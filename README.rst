@@ -1,3 +1,11 @@
+Standardized plugin integration (development fork)
+==================================================
+
+This fork begins a PBS-managed integration system. See ``docs/plugins/README.md``
+and the reviewed wiki source in ``docs/wiki/`` for the draft protocol, PBSGui
+requirements and current implementation limits. Descriptor registration and
+configuration are implemented; agent installation and execution remain planned.
+
 
 Build & Release Notes
 *********************

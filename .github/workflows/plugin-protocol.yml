@@ -1,0 +1,28 @@
+name: Plugin protocol foundation
+on:
+  push:
+    branches: [codex/plugin-protocol]
+  pull_request:
+    paths: ['pbs-plugin-protocol/**', 'docs/plugins/**', 'src/api2/config/plugins.rs', 'www/config/PluginView.js', '.github/workflows/plugin-protocol.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - name: Test the portable contract outside Debian workspace configuration
+        shell: bash
+        run: |
+          work=$(mktemp -d)
+          cp -r pbs-plugin-protocol "$work/"
+          mkdir -p "$work/docs/plugins"
+          cp -r docs/plugins/examples "$work/docs/plugins/"
+          cd "$work"
+          cargo test --manifest-path pbs-plugin-protocol/Cargo.toml
+      - name: Check native UI syntax
+        run: |
+          node --check www/config/PluginView.js
+          node --check www/NavigationTree.js

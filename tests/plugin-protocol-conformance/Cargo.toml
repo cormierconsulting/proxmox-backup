@@ -1,0 +1,16 @@
+[package]
+name = "pbs-plugin-protocol-conformance"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[test]]
+name = "contract"
+path = "contract.rs"
+
+[dev-dependencies]
+pbs-plugin-protocol = { path = "../../pbs-plugin-protocol" }
+serde_json = "1"
+jsonschema = { version = "0.66", default-features = false }

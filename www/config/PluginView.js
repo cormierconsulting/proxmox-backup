@@ -7,14 +7,17 @@ Ext.define('PBS.config.PluginView', {
         xclass: 'Ext.app.ViewController',
         reload: function () {
             let view = this.getView();
+            if (view.destroyed) { return; }
             Proxmox.Utils.API2Request({
                 url: '/config/plugins',
                 method: 'GET',
                 success: function (response) {
+                    if (view.destroyed) { return; }
                     view.digest = response.result.digest;
                     view.getStore().loadData(response.result.data);
                 },
                 failure: function (response) {
+                    if (view.destroyed) { return; }
                     Ext.Msg.alert(gettext('Error'), response.htmlStatus);
                 },
             });

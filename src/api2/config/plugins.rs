@@ -19,7 +19,12 @@ fn read() -> Result<(Vec<Registration>, [u8; 32]), Error> {
 
 #[api(
     input: { properties: {} },
-    returns: { description: "Plugin registrations (activation pending).", type: Array, items: { type: Object, properties: {} } },
+    returns: { description: "Plugin registrations (activation pending).", type: Array, items: {
+        description: "An integration descriptor and its registration state.",
+        type: Object,
+        additional_properties: true,
+        properties: {},
+    } },
     access: { permission: &Permission::Privilege(&[], PRIV_SYS_AUDIT, false) },
 )]
 /// List installed integration descriptors. No credentials are returned.
@@ -44,7 +49,7 @@ pub fn list_plugins(rpcenv: &mut dyn RpcEnvironment) -> Result<Vec<Value>, Error
     input: { properties: {
         registration: { type: String, max_length: 16384, description: "Protocol 0.1 registration JSON; no secrets." },
         digest: { type: String, description: "Current configuration SHA-256 digest." },
-        replace: { type: bool, default: false, description: "Update an existing registration." },
+        replace: { type: bool, optional: true, default: false, description: "Update an existing registration." },
     } },
     access: { permission: &Permission::Privilege(&[], PRIV_SYS_MODIFY, false) },
 )]

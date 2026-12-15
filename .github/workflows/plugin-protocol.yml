@@ -3,7 +3,6 @@ on:
   push:
     branches: [codex/plugin-protocol]
   pull_request:
-    paths: ['pbs-plugin-protocol/**', 'docs/plugins/**', 'src/api2/config/plugins.rs', 'www/config/PluginView.js', '.github/workflows/plugin-protocol.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,11 +17,16 @@ jobs:
         run: |
           work=$(mktemp -d)
           cp -r pbs-plugin-protocol "$work/"
-          mkdir -p "$work/docs/plugins"
-          cp -r docs/plugins/examples "$work/docs/plugins/"
+          mkdir -p "$work/docs" "$work/tests" "$work/src/api2/config"
+          cp -r docs/plugins "$work/docs/"
+          cp -r tests/plugin-protocol-conformance tests/plugin-api-smoke "$work/tests/"
+          cp src/api2/config/plugins.rs "$work/src/api2/config/"
           cd "$work"
           cargo test --manifest-path pbs-plugin-protocol/Cargo.toml
+          cargo test --manifest-path tests/plugin-protocol-conformance/Cargo.toml
+          cargo test --manifest-path tests/plugin-api-smoke/Cargo.toml
       - name: Check native UI syntax
         run: |
           node --check www/config/PluginView.js
           node --check www/NavigationTree.js
+          node --test tests/plugin-ui.test.cjs tests/plugin-schema.test.cjs

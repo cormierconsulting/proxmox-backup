@@ -52,18 +52,20 @@ impl Manifest {
             );
         }
         ensure!(
-            !self.name.trim().is_empty()
-                && self.name.len() <= 120
+            self.name
+                .chars()
+                .any(|c| !c.is_whitespace() && c != '\u{feff}')
+                && self.name.chars().count() <= 120
                 && !self.name.chars().any(char::is_control),
             "invalid plugin name"
         );
         let parts: Vec<_> = self.version.split('.').collect();
         ensure!(
-            parts.len() == 3
+            self.version.len() <= 64
+                && parts.len() == 3
                 && parts.iter().all(|p| !p.is_empty()
                     && (p.len() == 1 || !p.starts_with('0'))
-                    && p.bytes().all(|c| c.is_ascii_digit())
-                    && p.parse::<u32>().is_ok()),
+                    && p.bytes().all(|c| c.is_ascii_digit())),
             "version must be a numeric major.minor.patch"
         );
         ensure!(self.runtime == "remote-agent", "unsupported runtime");
@@ -98,7 +100,7 @@ impl Registration {
         ensure!(self.endpoint.len() <= 2048, "endpoint too long");
         let url = url::Url::parse(&self.endpoint)?;
         ensure!(
-            url.scheme() == "https" && url.host_str().is_some(),
+            url.scheme() == "https" && url.host_str().is_some() && url.port() != Some(0),
             "agent endpoint requires HTTPS"
         );
         ensure!(
@@ -108,6 +110,11 @@ impl Registration {
                 && url.fragment().is_none()
                 && url.path() == "/",
             "endpoint must be an HTTPS origin without credentials"
+        );
+        ensure!(
+            self.endpoint == url.origin().ascii_serialization()
+                || self.endpoint == format!("{}/", url.origin().ascii_serialization()),
+            "endpoint must be a canonical HTTPS origin"
         );
         ensure!(
             self.certificate_sha256.len() == 64
@@ -200,6 +207,9 @@ mod tests {
             "https://agent.example/path",
             "https://agent.example?token=secret",
             "file:///etc/passwd",
+            "https://agent.example/path/..",
+            "https://agent.example\n",
+            "https://agent.example:0",
         ] {
             r.endpoint = endpoint.into();
             assert!(r.validate().is_err());

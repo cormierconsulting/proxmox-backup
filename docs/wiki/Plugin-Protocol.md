@@ -22,8 +22,8 @@ Manifest input is limited to 16 KiB by the registration API.
 | --- | --- |
 | protocol | Exact string `0.1`; no implicit version fallback |
 | id | Lowercase reverse domain identifier, 3–80 bytes, no path separators |
-| name | Nonblank display text, at most 120 bytes, no control characters |
-| version | Three numeric u32 components; no leading zeroes |
+| name | Nonblank display text, at most 120 Unicode characters, no control characters |
+| version | Three numeric components, at most 64 ASCII characters total; no leading zeroes |
 | runtime | `remote-agent` |
 | capabilities | Unique nonempty array from the protocol capability vocabulary |
 
@@ -38,6 +38,8 @@ cannot authorize its own permissions.
 
 The registration wraps `manifest`, `endpoint` (HTTPS origin only, without
 userinfo, path, query or fragment), and `certificate_sha256` (64 hex digits).
+The origin must use canonical URL spelling, optionally with one trailing slash;
+port zero, embedded whitespace and paths that normalize to `/` are rejected.
 This version stores the operator-provided certificate pin; it does not contact
 the endpoint or verify that the agent presents that certificate yet.
 

@@ -30,10 +30,28 @@
 6. Run PBSGui Windows SQL/VSS/relay and end-to-end restore tests against the same
    immutable candidate. No production backup data or deployed services changed.
 
-The repository CI runs the portable protocol tests and JavaScript syntax checks.
-These do not substitute for a full Debian PBS build or a Windows SQL/VSS test.
+The repository CI runs portable protocol tests, schema/Rust conformance tests,
+API macro smoke tests against pinned Proxmox libraries, JavaScript syntax and UI
+callback tests. The macro harness stubs storage, hashing and privilege constants;
+it does not substitute for a full Debian PBS build or live API authorization tests.
 
 Local validation: five protocol tests passed; all twelve PBSGui web tests passed,
 including authenticated discovery, host/origin rejection and existing CLI/HTTP
 regressions. Native PBS JavaScript syntax and Rust formatting checks passed.
 Complete PBS compilation and live UI/API validation remain open.
+
+## Review follow-up
+
+GitHub Codex code and security reviews were requested for both PRs. The initial
+security reviews reported no findings. The PBS code review found schema/validator
+disagreement for Unicode names and large version components; the contract is now
+aligned with explicit boundary tests. The additional API macro check exposed a
+missing item description and incorrectly required defaulted `replace` parameter;
+both are corrected, and CI now compiles the production API module in a smoke harness.
+Endpoint validation rejects URL normalization tricks; delayed UI callbacks ignore
+destroyed views. PBSGui's operational runner explicitly returns zero on success
+so its passing Windows package report cannot inherit a null or stale exit code.
+
+Schema-conformance and API smoke tools have separate Cargo workspaces to avoid
+adding test-only dependencies to the Debian PBS dependency graph. Full PBS build,
+live UI/API validation and remote-agent runtime qualification remain open.

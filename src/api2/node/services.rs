@@ -1,9 +1,9 @@
 use std::process::{Command, Stdio};
 
-use anyhow::{bail, Error};
-use serde_json::{json, Value};
+use anyhow::{Error, bail};
+use serde_json::{Value, json};
 
-use proxmox_router::{list_subdirs_api_method, Permission, Router, RpcEnvironment, SubdirMap};
+use proxmox_router::{Permission, Router, RpcEnvironment, SubdirMap, list_subdirs_api_method};
 use proxmox_schema::api;
 use proxmox_sortable_macro::sortable;
 
@@ -22,15 +22,8 @@ static SERVICE_NAME_LIST: [&str; 7] = [
 ];
 
 pub fn real_service_name(service: &str) -> &str {
-    // since postfix package 3.1.0-3.1 the postfix unit is only here
-    // to manage subinstances, of which the default is called "-".
-    // This is where we look for the daemon status
-
-    if service == "postfix" {
-        "postfix@-"
-    } else {
-        service
-    }
+    // can be used to centrally map to templated units, like postfix was during Debian Bookworm.
+    service
 }
 
 fn get_full_service_state(service: &str) -> Result<Value, Error> {
@@ -192,7 +185,7 @@ fn get_service_state(service: String, _param: Value) -> Result<Value, Error> {
 }
 
 fn run_service_command(service: &str, cmd: &str, auth_id: Authid) -> Result<Value, Error> {
-    let workerid = format!("srv{}", &cmd);
+    let workerid = format!("srv{}", cmd);
 
     let cmd = match cmd {
         "start" | "stop" | "restart" => cmd.to_string(),
@@ -306,7 +299,7 @@ fn stop_service(
         permission: &Permission::Privilege(&["system", "services", "{service}"], PRIV_SYS_MODIFY, false),
     },
 )]
-/// Retart service.
+/// Restart service.
 fn restart_service(
     service: String,
     _param: Value,

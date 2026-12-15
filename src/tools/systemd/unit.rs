@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 
 fn run_command(mut command: Command) -> Result<(), Error> {
     let output = command
@@ -99,7 +99,7 @@ pub fn reload_unit(unit: &str) -> Result<(), Error> {
 #[test]
 fn test_escape_unit() -> Result<(), Error> {
     fn test_escape(i: &str, expected: &str, is_path: bool) {
-        use proxmox_sys::systemd::{escape_unit, unescape_unit};
+        use proxmox_systemd::{escape_unit, unescape_unit};
 
         let escaped = escape_unit(i, is_path);
         assert_eq!(escaped, expected);

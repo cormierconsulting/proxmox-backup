@@ -1,12 +1,12 @@
 //! Low-level disk (image) access functions for file restore VMs.
 use std::collections::HashMap;
-use std::fs::{create_dir_all, File};
+use std::fs::{File, create_dir_all};
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 
-use anyhow::{bail, format_err, Error};
-use lazy_static::lazy_static;
+use anyhow::{Error, bail, format_err};
 use log::{info, warn};
 
 use proxmox_schema::const_regex;
@@ -17,31 +17,29 @@ use pbs_api_types::BLOCKDEVICE_NAME_REGEX;
 
 const_regex! {
     VIRTIO_PART_REGEX = r"^vd[a-z]+(\d+)$";
-    ZPOOL_POOL_NAME_REGEX = r"^ {3}pool: (.*)$";
+    ZPOOL_POOL_NAME_REGEX = r"^ {2,3}pool: (.*)$";
     ZPOOL_IMPORT_DISK_REGEX = r"^\t {2,4}(vd[a-z]+(?:\d+)?)\s+ONLINE$";
 }
 
-lazy_static! {
-    static ref FS_OPT_MAP: HashMap<&'static str, &'static str> = {
-        let mut m = HashMap::new();
+static FS_OPT_MAP: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    let mut m = HashMap::new();
 
-        // otherwise ext complains about mounting read-only
-        m.insert("ext2", "noload");
-        m.insert("ext3", "noload");
-        m.insert("ext4", "noload");
+    // otherwise ext complains about mounting read-only
+    m.insert("ext2", "noload");
+    m.insert("ext3", "noload");
+    m.insert("ext4", "noload");
 
-        m.insert("xfs", "norecovery");
+    m.insert("xfs", "norecovery");
 
-        // ufs2 is used as default since FreeBSD 5.0 released in 2003, so let's assume that
-        // whatever the user is trying to restore is not using anything older...
-        m.insert("ufs", "ufstype=ufs2");
+    // ufs2 is used as default since FreeBSD 5.0 released in 2003, so let's assume that
+    // whatever the user is trying to restore is not using anything older...
+    m.insert("ufs", "ufstype=ufs2");
 
-        m.insert("ntfs", "utf8");
-        m.insert("ntfs3", "iocharset=utf8");
+    m.insert("ntfs", "utf8");
+    m.insert("ntfs3", "iocharset=utf8");
 
-        m
-    };
-}
+    m
+});
 
 pub enum ResolveResult {
     Path(PathBuf),
@@ -100,7 +98,7 @@ impl Bucket {
         let ty = ty.as_ref();
         haystack.iter_mut().find(|b| match b {
             Bucket::Partition(data) => {
-                if let Some(comp) = comp.get(0) {
+                if let Some(comp) = comp.first() {
                     ty == "part" && comp.as_ref().parse::<i32>().unwrap() == data.number
                 } else {
                     false
@@ -108,14 +106,14 @@ impl Bucket {
             }
             Bucket::RawFs(_) => ty == "raw",
             Bucket::ZPool(data) => {
-                if let Some(ref comp) = comp.get(0) {
+                if let Some(ref comp) = comp.first() {
                     ty == "zpool" && comp.as_ref() == data.name
                 } else {
                     false
                 }
             }
             Bucket::LVM(data) => {
-                if let (Some(ref vg), Some(ref lv)) = (comp.get(0), comp.get(1)) {
+                if let (Some(ref vg), Some(ref lv)) = (comp.first(), comp.get(1)) {
                     ty == "lvm" && vg.as_ref() == data.vg_name && lv.as_ref() == data.lv_name
                 } else {
                     false
@@ -194,7 +192,7 @@ impl Filesystems {
         let mut supported_fs = Vec::new();
         for f in BufReader::new(File::open("/proc/filesystems")?)
             .lines()
-            .filter_map(Result::ok)
+            .map_while(Result::ok)
         {
             // ZFS is treated specially, don't attempt to do a regular mount with it
             let f = f.trim();
@@ -396,7 +394,7 @@ impl DiskState {
             drive_info.insert(name.to_owned(), fidx.clone());
 
             // attempt to mount device directly
-            let dev_node = format!("/dev/{}", name);
+            let dev_node = format!("/dev/{name}");
             let size = Self::make_dev_node(&dev_node, sys_path)?;
             let mut dfs_bucket = Bucket::RawFs(PartitionBucketData {
                 dev_node: dev_node.clone(),
@@ -543,7 +541,7 @@ impl DiskState {
                     let metadata = metadata.trim_matches(&['[', ']'][..]);
                     info!("LVM: attempting to activate thinpool '{}'", metadata);
                     let mut cmd = Command::new("/sbin/lvchange");
-                    cmd.args(["-ay", "-y", &format!("{}/{}", vg_name, metadata)].iter());
+                    cmd.args(["-ay", "-y", &format!("{vg_name}/{metadata}")].iter());
                     if let Err(err) = run_command(cmd, None) {
                         // not critical, will simply mean its children can't be loaded
                         warn!("LVM: activating thinpool failed: {err}");

@@ -1,36 +1,49 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ::serde::{Deserialize, Serialize};
-use anyhow::Error;
-use hex::FromHex;
+use anyhow::{Context, Error, bail, format_err};
+use http_body_util::BodyExt;
 use serde_json::Value;
+use tracing::{info, warn};
 
-use proxmox_router::{http_bail, Permission, Router, RpcEnvironment, RpcEnvironmentType};
-use proxmox_schema::{api, param_bail, ApiType};
+use proxmox_router::{Permission, Router, RpcEnvironment, RpcEnvironmentType, http_bail};
+use proxmox_schema::{ApiType, api, param_bail};
 use proxmox_section_config::SectionConfigData;
-use proxmox_sys::{task_warn, WorkerTaskContext};
 use proxmox_uuid::Uuid;
 
 use pbs_api_types::{
-    Authid, DataStoreConfig, DataStoreConfigUpdater, DatastoreNotify, DatastoreTuning, KeepOptions,
-    MaintenanceMode, PruneJobConfig, PruneJobOptions, DATASTORE_SCHEMA, PRIV_DATASTORE_ALLOCATE,
-    PRIV_DATASTORE_AUDIT, PRIV_DATASTORE_MODIFY, PROXMOX_CONFIG_DIGEST_SCHEMA, UPID_SCHEMA,
+    Authid, DATASTORE_SCHEMA, DataStoreConfig, DataStoreConfigUpdater, DatastoreBackendType,
+    DatastoreNotify, KeepOptions, MaintenanceMode, MaintenanceType, PRIV_DATASTORE_ALLOCATE,
+    PRIV_DATASTORE_AUDIT, PRIV_DATASTORE_MODIFY, PRIV_SYS_MODIFY, PROXMOX_CONFIG_DIGEST_SCHEMA,
+    PruneJobConfig, PruneJobOptions, UPID_SCHEMA,
 };
 use pbs_config::BackupLockGuard;
 use pbs_datastore::chunk_store::ChunkStore;
 
-use crate::api2::admin::{
-    prune::list_prune_jobs, sync::list_sync_jobs, verify::list_verification_jobs,
-};
-use crate::api2::config::prune::{delete_prune_job, do_create_prune_job};
+use crate::api2::admin::datastore::do_mount_device;
+use crate::api2::admin::prune::list_prune_jobs;
+use crate::api2::admin::sync::{ListSyncDirection, list_config_sync_jobs};
+use crate::api2::admin::verify::list_verification_jobs;
+use crate::api2::config::prune::{delete_prune_job, do_create_prune_job, has_prune_job};
 use crate::api2::config::sync::delete_sync_job;
 use crate::api2::config::tape_backup_job::{delete_tape_backup_job, list_tape_backup_jobs};
 use crate::api2::config::verify::delete_verification_job;
 use pbs_config::CachedUserInfo;
 
+use pbs_datastore::{DataStore, S3_DATASTORE_IN_USE_MARKER, get_datastore_mount_status};
 use proxmox_rest_server::WorkerTask;
+use proxmox_s3_client::{S3_HTTP_REQUEST_TIMEOUT, S3ObjectKey};
 
 use crate::server::jobstate;
+use crate::tools::disks::unmount_by_mountpoint;
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct InUseContent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
+}
 
 #[api(
     input: {
@@ -66,33 +79,167 @@ pub fn list_datastores(
     Ok(list.into_iter().filter(filter_by_privs).collect())
 }
 
+struct UnmountGuard {
+    path: Option<PathBuf>,
+}
+
+impl UnmountGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        UnmountGuard { path }
+    }
+
+    fn disable(mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for UnmountGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            if let Err(e) = unmount_by_mountpoint(path) {
+                warn!("could not unmount device: {e}");
+            }
+        }
+    }
+}
+
 pub(crate) fn do_create_datastore(
     _lock: BackupLockGuard,
     mut config: SectionConfigData,
-    datastore: DataStoreConfig,
-    worker: Option<&dyn WorkerTaskContext>,
+    mut datastore: DataStoreConfig,
+    reuse_datastore: bool,
+    overwrite_in_use: bool,
 ) -> Result<(), Error> {
-    let path: PathBuf = datastore.path.clone().into();
+    let path: PathBuf = datastore.absolute_path().into();
 
-    let tuning: DatastoreTuning = serde_json::from_value(
-        DatastoreTuning::API_SCHEMA
-            .parse_property_string(datastore.tuning.as_deref().unwrap_or(""))?,
-    )?;
-    let backup_user = pbs_config::backup_user()?;
-    let _store = ChunkStore::create(
-        &datastore.name,
-        path,
-        backup_user.uid,
-        backup_user.gid,
-        worker,
-        tuning.sync_level.unwrap_or_default(),
-    )?;
+    if path.parent().is_none() && datastore.backing_device.is_none() {
+        bail!("cannot create datastore in root path");
+    }
+
+    let existing_stores = config.convert_to_typed_array("datastore")?;
+    if let Err(err) = datastore.ensure_not_nested(&existing_stores) {
+        param_bail!("path", err);
+    }
+
+    let tuning = pbs_config::datastore::parse_datastore_tuning_options(&datastore)?;
+    let (backend_type, backend_s3_client) =
+        match DataStore::s3_client_and_backend_from_datastore_config(&datastore)? {
+            (backend_type, Some(s3_client)) => {
+                if !overwrite_in_use {
+                    let object_key = S3ObjectKey::try_from(S3_DATASTORE_IN_USE_MARKER)
+                        .context("failed to generate s3 object key")?;
+                    if let Some(response) =
+                        proxmox_async::runtime::block_on(s3_client.get_object(object_key.clone()))
+                            .context("failed to get in-use marker from bucket")?
+                    {
+                        let content = proxmox_async::runtime::block_on(response.content.collect())
+                            .unwrap_or_default();
+                        let content =
+                            String::from_utf8(content.to_bytes().to_vec()).unwrap_or_default();
+                        let in_use: InUseContent =
+                            serde_json::from_str(&content).unwrap_or_default();
+                        if let Some(hostname) = in_use.hostname {
+                            bail!("Bucket already contains datastore in use by host {hostname}");
+                        } else {
+                            bail!("Bucket already contains datastore in use");
+                        }
+                    }
+                }
+
+                (backend_type, Some(Arc::new(s3_client)))
+            }
+            (backend_type, None) => (backend_type, None),
+        };
+
+    let unmount_guard = if datastore.backing_device.is_some() {
+        do_mount_device(datastore.clone())?;
+        UnmountGuard::new(Some(path.clone()))
+    } else {
+        UnmountGuard::new(None)
+    };
+
+    let chunk_store = if reuse_datastore && backend_type == DatastoreBackendType::Filesystem {
+        ChunkStore::verify_chunkstore(&path).and_then(|_| {
+            // Must be the only instance accessing and locking the chunk store,
+            // dropping will close all other locks from this process on the lockfile as well.
+            ChunkStore::open(
+                &datastore.name,
+                &path,
+                tuning.sync_level.unwrap_or_default(),
+            )
+        })?
+    } else {
+        if !reuse_datastore && backend_type == DatastoreBackendType::Filesystem {
+            if let Ok(dir) = std::fs::read_dir(&path) {
+                for file in dir {
+                    let name = file?.file_name();
+                    let name = name.to_str();
+                    if !name.is_some_and(|name| name.starts_with('.') || name == "lost+found") {
+                        bail!("datastore path not empty");
+                    }
+                }
+            }
+        }
+        if reuse_datastore && backend_type == DatastoreBackendType::S3 {
+            let chunks_path = path.join(".chunks");
+            if let Err(err) = std::fs::remove_dir_all(&chunks_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err).with_context(|| {
+                        format!("failed to remove pre-existing chunks in {chunks_path:?}")
+                    });
+                }
+            }
+            // starting out in maintenance mode s3-refresh,
+            // so no other operation will start until done with that.
+            datastore.set_maintenance_mode(Some(MaintenanceMode {
+                ty: MaintenanceType::S3Refresh,
+                message: None,
+            }))?;
+        }
+        let backup_user = proxmox_product_config::get_api_user();
+        ChunkStore::create(
+            &datastore.name,
+            path.clone(),
+            backup_user.uid,
+            backup_user.gid,
+            tuning.sync_level.unwrap_or_default(),
+        )?
+    };
+
+    if let Some(ref s3_client) = backend_s3_client {
+        let object_key = S3ObjectKey::try_from(S3_DATASTORE_IN_USE_MARKER)
+            .context("failed to generate s3 object key")?;
+        let content = serde_json::to_string(&InUseContent {
+            hostname: Some(proxmox_sys::nodename().to_string()),
+        })
+        .context("failed to encode hostname")?;
+        proxmox_async::runtime::block_on(s3_client.put_object(
+            object_key,
+            hyper::body::Bytes::from(content).into(),
+            Some(S3_HTTP_REQUEST_TIMEOUT),
+            true,
+        ))
+        .context("failed to upload in-use marker for datastore")?;
+    }
+
+    if tuning.gc_atime_safety_check.unwrap_or(true) {
+        chunk_store
+            .check_fs_atime_updates(true, backend_s3_client)
+            .context("access time safety check failed")?;
+        info!("Access time update check successful.");
+    } else {
+        info!("Access time update check skipped.");
+    }
 
     config.set_data(&datastore.name, "datastore", &datastore)?;
 
     pbs_config::datastore::save_config(&config)?;
 
-    jobstate::create_state_file("garbage_collection", &datastore.name)
+    jobstate::create_state_file("garbage_collection", &datastore.name)?;
+
+    unmount_guard.disable();
+
+    Ok(())
 }
 
 #[api(
@@ -103,45 +250,86 @@ pub(crate) fn do_create_datastore(
                 type: DataStoreConfig,
                 flatten: true,
             },
+            "reuse-datastore": {
+                type: Boolean,
+                optional: true,
+                default: false,
+                description: "Re-use existing datastore directory."
+            },
+            "overwrite-in-use": {
+                type: Boolean,
+                optional: true,
+                default: false,
+                description: "Overwrite in use marker (S3 backed datastores only)."
+            },
         },
     },
     access: {
+        description: "Requires Datastore.Allocate and, for a backing-device, Sys.Modify on '/system/disks'.",
         permission: &Permission::Privilege(&["datastore"], PRIV_DATASTORE_ALLOCATE, false),
     },
 )]
 /// Create new datastore config.
 pub fn create_datastore(
     config: DataStoreConfig,
+    reuse_datastore: bool,
+    overwrite_in_use: bool,
     rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<String, Error> {
     let lock = pbs_config::datastore::lock_config()?;
 
     let (section_config, _digest) = pbs_config::datastore::config()?;
 
-    if section_config.sections.get(&config.name).is_some() {
+    if section_config.sections.contains_key(&config.name) {
         param_bail!("name", "datastore '{}' already exists.", config.name);
+    }
+
+    if config.backing_device.is_none() && !config.path.starts_with("/") {
+        param_bail!(
+            "path",
+            "expected an absolute path, '{}' is not",
+            config.path
+        );
+    }
+    if config.backing_device.is_some() && config.path.starts_with("/") {
+        param_bail!(
+            "path",
+            "expected a relative on-device path, '{}' is not",
+            config.path
+        );
+    }
+    if config.backing_device.is_none() && config.gc_on_unmount.unwrap_or(false) {
+        param_bail!("gc-on-unmount", "only supported on removable datastores",);
     }
 
     let auth_id: Authid = rpcenv.get_auth_id().unwrap().parse()?;
     let to_stdout = rpcenv.env_type() == RpcEnvironmentType::CLI;
 
-    let prune_job_config = config.prune_schedule.as_ref().map(|schedule| {
-        let mut id = format!("default-{}-{}", config.name, Uuid::generate());
-        id.truncate(32);
+    if config.backing_device.is_some() {
+        let user_info = CachedUserInfo::new()?;
+        user_info.check_privs(&auth_id, &["system", "disks"], PRIV_SYS_MODIFY, false)?;
+    }
 
-        PruneJobConfig {
-            id,
-            store: config.name.clone(),
-            comment: None,
-            disable: false,
-            schedule: schedule.clone(),
-            options: PruneJobOptions {
-                keep: config.keep.clone(),
-                max_depth: None,
-                ns: None,
-            },
-        }
-    });
+    let mut prune_job_config = None;
+    if config.keep.keeps_something() || !has_prune_job(&config.name)? {
+        prune_job_config = config.prune_schedule.as_ref().map(|schedule| {
+            let mut id = format!("default-{}-{}", config.name, Uuid::generate());
+            id.truncate(32);
+
+            PruneJobConfig {
+                id,
+                store: config.name.clone(),
+                comment: None,
+                disable: false,
+                schedule: schedule.clone(),
+                options: PruneJobOptions {
+                    keep: config.keep.clone(),
+                    max_depth: None,
+                    ns: None,
+                },
+            }
+        });
+    }
 
     // clearing prune settings in the datastore config, as they are now handled by prune jobs
     let config = DataStoreConfig {
@@ -150,19 +338,37 @@ pub fn create_datastore(
         ..config
     };
 
+    let store_name = config.name.to_string();
+
+    let (backend, s3_client) = DataStore::s3_client_and_backend_from_datastore_config(&config)?;
+    if let Some(s3_client) = s3_client {
+        proxmox_async::runtime::block_on(s3_client.head_bucket())
+            .context("failed to access bucket")
+            .map_err(|err| format_err!("{err:#}"))?;
+    }
+
     WorkerTask::new_thread(
         "create-datastore",
-        Some(config.name.to_string()),
+        Some(store_name.clone()),
         auth_id.to_string(),
         to_stdout,
         move |worker| {
-            do_create_datastore(lock, section_config, config, Some(&worker))?;
+            do_create_datastore(
+                lock,
+                section_config,
+                config,
+                reuse_datastore,
+                overwrite_in_use,
+            )?;
 
             if let Some(prune_job_config) = prune_job_config {
-                do_create_prune_job(prune_job_config, Some(&worker))
-            } else {
-                Ok(())
+                do_create_prune_job(prune_job_config)?;
             }
+
+            if reuse_datastore && backend == DatastoreBackendType::S3 {
+                crate::api2::admin::datastore::do_s3_refresh(&store_name, &worker)?;
+            }
+            Ok(())
         },
     )
 }
@@ -202,6 +408,8 @@ pub enum DeletableProperty {
     Comment,
     /// Delete the garbage collection schedule.
     GcSchedule,
+    /// Delete the gc-on-unmount property.
+    GcOnUnmount,
     /// Delete the prune job schedule.
     PruneSchedule,
     /// Delete the keep-last property
@@ -228,6 +436,12 @@ pub enum DeletableProperty {
     Tuning,
     /// Delete the maintenance-mode property
     MaintenanceMode,
+    /// Delete the notification-thresholds property
+    NotificationThresholds,
+    /// Delete the counter reset schedule.
+    CounterResetSchedule,
+    /// Delete the maximum snapshot time skew property.
+    MaxSnapshotTimeSkew,
 }
 
 #[api(
@@ -271,10 +485,7 @@ pub fn update_datastore(
     // pass/compare digest
     let (mut config, expected_digest) = pbs_config::datastore::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     let mut data: DataStoreConfig = config.lookup("datastore", &name)?;
 
@@ -286,6 +497,9 @@ pub fn update_datastore(
                 }
                 DeletableProperty::GcSchedule => {
                     data.gc_schedule = None;
+                }
+                DeletableProperty::GcOnUnmount => {
+                    data.gc_on_unmount = None;
                 }
                 DeletableProperty::PruneSchedule => {
                     data.prune_schedule = None;
@@ -326,6 +540,16 @@ pub fn update_datastore(
                 DeletableProperty::MaintenanceMode => {
                     data.set_maintenance_mode(None)?;
                 }
+                DeletableProperty::NotificationThresholds => {
+                    data.notification_thresholds = None;
+                    update_thresholds(&data)?;
+                }
+                DeletableProperty::CounterResetSchedule => {
+                    data.counter_reset_schedule = None;
+                }
+                DeletableProperty::MaxSnapshotTimeSkew => {
+                    data.max_snapshot_time_skew = None;
+                }
             }
         }
     }
@@ -343,6 +567,13 @@ pub fn update_datastore(
     if update.gc_schedule.is_some() {
         gc_schedule_changed = data.gc_schedule != update.gc_schedule;
         data.gc_schedule = update.gc_schedule;
+    }
+
+    if update.gc_on_unmount.is_some() {
+        if data.backing_device.is_none() && update.gc_on_unmount.unwrap_or(false) {
+            param_bail!("gc-on-unmount", "only supported on removable datastores",);
+        }
+        data.gc_on_unmount = update.gc_on_unmount;
     }
 
     macro_rules! prune_disabled {
@@ -411,6 +642,19 @@ pub fn update_datastore(
         data.set_maintenance_mode(maintenance_mode)?;
     }
 
+    if update.notification_thresholds.is_some() {
+        data.notification_thresholds = update.notification_thresholds;
+        update_thresholds(&data)?;
+    }
+
+    if update.counter_reset_schedule.is_some() {
+        data.counter_reset_schedule = update.counter_reset_schedule;
+    }
+
+    if update.max_snapshot_time_skew.is_some() {
+        data.max_snapshot_time_skew = update.max_snapshot_time_skew;
+    }
+
     config.set_data(&name, "datastore", &data)?;
 
     pbs_config::datastore::save_config(&config)?;
@@ -427,12 +671,12 @@ pub fn update_datastore(
             if let Ok(proxy_pid) =
                 proxmox_rest_server::read_pid(pbs_buildcfg::PROXMOX_BACKUP_PROXY_PID_FN)
             {
-                let sock = proxmox_rest_server::ctrl_sock_from_pid(proxy_pid);
-                let _ = proxmox_rest_server::send_raw_command(
+                let sock = proxmox_daemon::command_socket::path_from_pid(proxy_pid);
+                let _ = proxmox_daemon::command_socket::send_raw(
                     sock,
                     &format!(
                         "{{\"command\":\"update-datastore-cache\",\"args\":\"{}\"}}\n",
-                        &name
+                        name
                     ),
                 )
                 .await;
@@ -440,6 +684,16 @@ pub fn update_datastore(
         });
     }
 
+    Ok(())
+}
+
+fn update_thresholds(config: &DataStoreConfig) -> Result<(), Error> {
+    let backend_config = pbs_config::datastore::parse_backend_config(config)?;
+    if backend_config.ty.unwrap_or_default() == DatastoreBackendType::S3 {
+        let mut request_counters =
+            pbs_datastore::DataStore::request_counters(config, &backend_config)?;
+        pbs_datastore::DataStore::update_notification_thresholds(&mut request_counters, config)?;
+    }
     Ok(())
 }
 
@@ -469,6 +723,7 @@ pub fn update_datastore(
         },
     },
     access: {
+        description: "Requires Datastore.Allocate and, for a backing-device, Sys.Modify on '/system/disks'.",
         permission: &Permission::Privilege(&["datastore", "{name}"], PRIV_DATASTORE_ALLOCATE, false),
     },
     returns: {
@@ -487,20 +742,37 @@ pub async fn delete_datastore(
 
     let (config, expected_digest) = pbs_config::datastore::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     if !config.sections.contains_key(&name) {
         http_bail!(NOT_FOUND, "datastore '{}' does not exist.", name);
+    }
+
+    let store_config: DataStoreConfig = config.lookup("datastore", &name)?;
+
+    if store_config.backing_device.is_some() {
+        let auth_id: Authid = rpcenv.get_auth_id().unwrap().parse()?;
+        let user_info = CachedUserInfo::new()?;
+        user_info.check_privs(&auth_id, &["system", "disks"], PRIV_SYS_MODIFY, false)?;
+    }
+
+    if destroy_data && get_datastore_mount_status(&store_config) == Some(false) {
+        http_bail!(
+            BAD_REQUEST,
+            "cannot destroy data on '{name}' unless the datastore is mounted"
+        );
     }
 
     if !keep_job_configs {
         for job in list_verification_jobs(Some(name.clone()), Value::Null, rpcenv)? {
             delete_verification_job(job.config.id, None, rpcenv)?
         }
-        for job in list_sync_jobs(Some(name.clone()), Value::Null, rpcenv)? {
+        for job in list_config_sync_jobs(
+            Some(name.clone()),
+            Some(ListSyncDirection::All),
+            Value::Null,
+            rpcenv,
+        )? {
             delete_sync_job(job.config.id, None, rpcenv)?
         }
         for job in list_prune_jobs(Some(name.clone()), Value::Null, rpcenv)? {
@@ -508,7 +780,7 @@ pub async fn delete_datastore(
         }
 
         let (mut tree, _digest) = pbs_config::acl::config()?;
-        tree.delete_node(&format!("/datastore/{}", name));
+        tree.delete_node(&format!("/datastore/{name}"));
         pbs_config::acl::save_config(&tree)?;
 
         let tape_jobs = list_tape_backup_jobs(Value::Null, rpcenv)?;
@@ -522,14 +794,26 @@ pub async fn delete_datastore(
 
     let auth_id: Authid = rpcenv.get_auth_id().unwrap().parse()?;
     let to_stdout = rpcenv.env_type() == RpcEnvironmentType::CLI;
+    if let Ok(proxy_pid) = proxmox_rest_server::read_pid(pbs_buildcfg::PROXMOX_BACKUP_PROXY_PID_FN)
+    {
+        let sock = proxmox_daemon::command_socket::path_from_pid(proxy_pid);
+        let _ = proxmox_daemon::command_socket::send_raw(
+            sock,
+            &format!(
+                "{{\"command\":\"update-datastore-cache\",\"args\":\"{}\"}}\n",
+                name.clone()
+            ),
+        )
+        .await;
+    };
 
     let upid = WorkerTask::new_thread(
         "delete-datastore",
         Some(name.clone()),
         auth_id.to_string(),
         to_stdout,
-        move |worker| {
-            pbs_datastore::DataStore::destroy(&name, destroy_data, &worker)?;
+        move |_worker| {
+            pbs_datastore::DataStore::destroy(&name, destroy_data)?;
 
             // ignore errors
             let _ = jobstate::remove_state_file("prune", &name);
@@ -538,7 +822,24 @@ pub async fn delete_datastore(
             if let Err(err) =
                 proxmox_async::runtime::block_on(crate::server::notify_datastore_removed())
             {
-                task_warn!(worker, "failed to notify after datastore removal: {err}");
+                warn!("failed to notify after datastore removal: {err}");
+            }
+
+            // cleanup for removable datastores
+            //  - unmount
+            //  - remove mount dir, if destroy_data
+            if store_config.backing_device.is_some() {
+                let mount_point = store_config.absolute_path();
+                if get_datastore_mount_status(&store_config) == Some(true) {
+                    if let Err(e) = unmount_by_mountpoint(Path::new(&mount_point)) {
+                        warn!("could not unmount device after deletion: {e}");
+                    }
+                }
+                if destroy_data {
+                    if let Err(e) = std::fs::remove_dir(&mount_point) {
+                        warn!("could not remove directory after deletion: {e}");
+                    }
+                }
             }
 
             Ok(())

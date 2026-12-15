@@ -1,11 +1,12 @@
 use anyhow::Error;
 use serde_json::Value;
 
-use proxmox_router::{cli::*, ApiHandler, RpcEnvironment};
+use proxmox_router::{ApiHandler, RpcEnvironment, cli::*};
 use proxmox_schema::api;
 
 use pbs_api_types::JOB_ID_SCHEMA;
 
+use crate::api2::admin::sync::ListSyncDirection;
 use proxmox_backup::api2;
 
 fn render_group_filter(value: &Value, _record: &Value) -> Result<String, Error> {
@@ -20,6 +21,10 @@ fn render_group_filter(value: &Value, _record: &Value) -> Result<String, Error> 
 #[api(
     input: {
         properties: {
+            "sync-direction": {
+                type: ListSyncDirection,
+                optional: true,
+            },
             "output-format": {
                 schema: OUTPUT_FORMAT,
                 optional: true,
@@ -39,6 +44,7 @@ fn list_sync_jobs(param: Value, rpcenv: &mut dyn RpcEnvironment) -> Result<Value
 
     let options = default_table_format_options()
         .column(ColumnConfig::new("id"))
+        .column(ColumnConfig::new("sync-direction"))
         .column(ColumnConfig::new("store"))
         .column(ColumnConfig::new("remote"))
         .column(ColumnConfig::new("remote-store"))

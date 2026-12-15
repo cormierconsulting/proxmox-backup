@@ -1,10 +1,9 @@
 use ::serde::{Deserialize, Serialize};
 /// Configure OpenId realms
 use anyhow::Error;
-use hex::FromHex;
 use serde_json::Value;
 
-use proxmox_router::{http_bail, Permission, Router, RpcEnvironment};
+use proxmox_router::{Permission, Router, RpcEnvironment, http_bail};
 use proxmox_schema::{api, param_bail};
 
 use pbs_api_types::{
@@ -65,6 +64,10 @@ pub fn create_openid_realm(config: OpenIdRealmConfig) -> Result<(), Error> {
         param_bail!("realm", "realm '{}' already exists.", config.realm);
     }
 
+    if let Some(true) = config.default {
+        domains::unset_default_realm(&mut domains)?;
+    }
+
     domains.set_data(&config.realm, "openid", &config)?;
 
     domains::save_config(&domains)?;
@@ -99,10 +102,7 @@ pub fn delete_openid_realm(
 
     let (mut domains, expected_digest) = domains::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     if domains.sections.remove(&realm).is_none() {
         http_bail!(NOT_FOUND, "realm '{}' does not exist.", realm);
@@ -149,6 +149,8 @@ pub enum DeletableProperty {
     ClientKey,
     /// Delete the comment property.
     Comment,
+    /// Delete the default property.
+    Default,
     /// Delete the autocreate property
     Autocreate,
     /// Delete the scopes property
@@ -157,6 +159,8 @@ pub enum DeletableProperty {
     Prompt,
     /// Delete the acr_values property
     AcrValues,
+    /// Delete the audiences property
+    Audiences,
 }
 
 #[api(
@@ -201,10 +205,7 @@ pub fn update_openid_realm(
 
     let (mut domains, expected_digest) = domains::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     let mut config: OpenIdRealmConfig = domains.lookup("openid", &realm)?;
 
@@ -216,6 +217,9 @@ pub fn update_openid_realm(
                 }
                 DeletableProperty::Comment => {
                     config.comment = None;
+                }
+                DeletableProperty::Default => {
+                    config.default = None;
                 }
                 DeletableProperty::Autocreate => {
                     config.autocreate = None;
@@ -229,6 +233,9 @@ pub fn update_openid_realm(
                 DeletableProperty::AcrValues => {
                     config.acr_values = None;
                 }
+                DeletableProperty::Audiences => {
+                    config.audiences = None;
+                }
             }
         }
     }
@@ -240,6 +247,13 @@ pub fn update_openid_realm(
         } else {
             config.comment = Some(comment);
         }
+    }
+
+    if let Some(true) = update.default {
+        domains::unset_default_realm(&mut domains)?;
+        config.default = Some(true);
+    } else {
+        config.default = None;
     }
 
     if let Some(issuer_url) = update.issuer_url {
@@ -263,6 +277,9 @@ pub fn update_openid_realm(
     }
     if update.acr_values.is_some() {
         config.acr_values = update.acr_values;
+    }
+    if update.audiences.is_some() {
+        config.audiences = update.audiences;
     }
 
     domains.set_data(&realm, "openid", &config)?;

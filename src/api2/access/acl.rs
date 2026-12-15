@@ -1,14 +1,13 @@
 //! Manage Access Control Lists
 
-use anyhow::{bail, Error};
-use hex::FromHex;
+use anyhow::{Error, bail};
 
 use proxmox_router::{Permission, Router, RpcEnvironment};
 use proxmox_schema::api;
 
 use pbs_api_types::{
-    AclListItem, Authid, Role, ACL_PATH_SCHEMA, ACL_PROPAGATE_SCHEMA, PRIV_PERMISSIONS_MODIFY,
-    PRIV_SYS_AUDIT, PROXMOX_CONFIG_DIGEST_SCHEMA, PROXMOX_GROUP_ID_SCHEMA,
+    ACL_PATH_SCHEMA, ACL_PROPAGATE_SCHEMA, AclListItem, Authid, PRIV_PERMISSIONS_MODIFY,
+    PRIV_SYS_AUDIT, PROXMOX_CONFIG_DIGEST_SCHEMA, PROXMOX_GROUP_ID_SCHEMA, Role,
 };
 
 use pbs_config::acl::AclTreeNode;
@@ -73,7 +72,7 @@ fn extract_acl_node_data(
         return;
     }
     for (comp, child) in &node.children {
-        let new_path = format!("{}/{}", path, comp);
+        let new_path = format!("{path}/{comp}");
         extract_acl_node_data(child, &new_path, list, exact, auth_id_filter);
     }
 }
@@ -218,10 +217,7 @@ pub fn update_acl(
 
     let (mut tree, expected_digest) = pbs_config::acl::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     let propagate = propagate.unwrap_or(true);
 
@@ -233,7 +229,7 @@ pub fn update_acl(
         if !delete {
             // Note: we allow to delete non-existent users
             let user_cfg = pbs_config::user::cached_config()?;
-            if user_cfg.sections.get(&auth_id.to_string()).is_none() {
+            if !user_cfg.sections.contains_key(&auth_id.to_string()) {
                 bail!(format!(
                     "no such {}.",
                     if auth_id.is_token() {

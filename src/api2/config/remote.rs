@@ -1,20 +1,20 @@
 use ::serde::{Deserialize, Serialize};
-use anyhow::{bail, format_err, Error};
-use hex::FromHex;
+use anyhow::{Error, bail, format_err};
 use pbs_api_types::BackupNamespace;
 use pbs_api_types::NamespaceListItem;
-use proxmox_router::list_subdirs_api_method;
 use proxmox_router::SubdirMap;
+use proxmox_router::list_subdirs_api_method;
 use proxmox_sortable_macro::sortable;
 use serde_json::Value;
 
-use proxmox_router::{http_bail, http_err, ApiMethod, Permission, Router, RpcEnvironment};
+use proxmox_router::{ApiMethod, Permission, Router, RpcEnvironment, http_bail, http_err};
 use proxmox_schema::{api, param_bail};
 
 use pbs_api_types::{
-    Authid, DataStoreListItem, GroupListItem, RateLimitConfig, Remote, RemoteConfig,
-    RemoteConfigUpdater, RemoteWithoutPassword, SyncJobConfig, DATASTORE_SCHEMA, PRIV_REMOTE_AUDIT,
+    Authid, DATASTORE_SCHEMA, DataStoreListItem, GroupListItem, PRIV_REMOTE_AUDIT,
     PRIV_REMOTE_MODIFY, PROXMOX_CONFIG_DIGEST_SCHEMA, REMOTE_ID_SCHEMA, REMOTE_PASSWORD_SCHEMA,
+    RateLimitConfig, Remote, RemoteConfig, RemoteConfigUpdater, RemoteWithoutPassword,
+    SyncJobConfig,
 };
 use pbs_client::{HttpClient, HttpClientOptions};
 use pbs_config::sync;
@@ -89,7 +89,7 @@ pub fn create_remote(name: String, config: RemoteConfig, password: String) -> Re
 
     let (mut section_config, _digest) = pbs_config::remote::config()?;
 
-    if section_config.sections.get(&name).is_some() {
+    if section_config.sections.contains_key(&name) {
         param_bail!("name", "remote '{}' already exists.", name);
     }
 
@@ -142,6 +142,8 @@ pub enum DeletableProperty {
     Fingerprint,
     /// Delete the port property.
     Port,
+    /// Delete the use_node_proxy property.
+    UseNodeProxy,
 }
 
 #[api(
@@ -190,10 +192,7 @@ pub fn update_remote(
 
     let (mut config, expected_digest) = pbs_config::remote::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     let mut data: Remote = config.lookup("remote", &name)?;
 
@@ -208,6 +207,9 @@ pub fn update_remote(
                 }
                 DeletableProperty::Port => {
                     data.config.port = None;
+                }
+                DeletableProperty::UseNodeProxy => {
+                    data.config.use_node_proxy = None;
                 }
             }
         }
@@ -236,6 +238,10 @@ pub fn update_remote(
 
     if update.fingerprint.is_some() {
         data.config.fingerprint = update.fingerprint;
+    }
+
+    if update.use_node_proxy.is_some() {
+        data.config.use_node_proxy = update.use_node_proxy;
     }
 
     config.set_data(&name, "remote", &data)?;
@@ -268,7 +274,7 @@ pub fn delete_remote(name: String, digest: Option<String>) -> Result<(), Error> 
 
     let job_list: Vec<SyncJobConfig> = sync_jobs.convert_to_typed_array("sync")?;
     for job in job_list {
-        if job.remote.map_or(false, |id| id == name) {
+        if job.remote.is_some_and(|id| id == name) {
             param_bail!(
                 "name",
                 "remote '{}' is used by sync job '{}' (datastore '{}')",
@@ -283,16 +289,10 @@ pub fn delete_remote(name: String, digest: Option<String>) -> Result<(), Error> 
 
     let (mut config, expected_digest) = pbs_config::remote::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
-    match config.sections.get(&name) {
-        Some(_) => {
-            config.sections.remove(&name);
-        }
-        None => http_bail!(NOT_FOUND, "remote '{}' does not exist.", name),
+    if config.sections.remove(&name).is_none() {
+        http_bail!(NOT_FOUND, "remote '{}' does not exist.", name);
     }
 
     pbs_config::remote::save_config(&config)?;
@@ -312,6 +312,10 @@ pub fn remote_client_config(
 
     if let Some(limit) = limit {
         options = options.rate_limit(limit);
+    }
+    if remote.config.use_node_proxy.unwrap_or(false) {
+        let proxy = pbs_config::node::node_http_proxy_config()?;
+        options = options.proxy(proxy);
     }
 
     let client = HttpClient::new(
@@ -431,7 +435,7 @@ pub async fn scan_remote_namespaces(
     let client = remote_client(&remote, None).await.map_err(map_remote_err)?;
     let api_res = client
         .get(
-            &format!("api2/json/admin/datastore/{}/namespace", store),
+            &format!("api2/json/admin/datastore/{store}/namespace"),
             None,
         )
         .await
@@ -494,7 +498,7 @@ pub async fn scan_remote_groups(
     let args = namespace.map(|ns| json!({ "ns": ns }));
 
     let api_res = client
-        .get(&format!("api2/json/admin/datastore/{}/groups", store), args)
+        .get(&format!("api2/json/admin/datastore/{store}/groups"), args)
         .await
         .map_err(map_remote_err)?;
     let parse_res = match api_res.get("data") {

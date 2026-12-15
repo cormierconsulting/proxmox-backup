@@ -1,7 +1,7 @@
 use anyhow::Error;
 use serde_json::Value;
 
-use proxmox_router::{cli::*, ApiHandler, RpcEnvironment};
+use proxmox_router::{ApiHandler, RpcEnvironment, cli::*};
 use proxmox_schema::api;
 
 use proxmox_backup::api2;
@@ -30,7 +30,7 @@ fn list_network_devices(mut param: Value, rpcenv: &mut dyn RpcEnvironment) -> Re
 
     if let Value::String(ref diff) = rpcenv["changes"] {
         if output_format == "text" {
-            eprintln!("pending changes:\n{}\n", diff);
+            eprintln!("pending changes:\n{diff}\n");
         }
     }
 
@@ -123,8 +123,26 @@ fn pending_network_changes(
     };
 
     if let Value::String(ref diff) = rpcenv["changes"] {
-        println!("{}", diff);
+        println!("{diff}");
     }
+
+    Ok(Value::Null)
+}
+
+#[api()]
+/// Reload network changes
+async fn reload_network_changes(
+    mut param: Value,
+    rpcenv: &mut dyn RpcEnvironment,
+) -> Result<Value, Error> {
+    param["node"] = "localhost".into();
+
+    let info = &api2::node::network::API_METHOD_RELOAD_NETWORK_CONFIG;
+    let result = match info.handler {
+        ApiHandler::Async(handler) => (handler)(param, info, rpcenv).await?,
+        _ => unreachable!(),
+    };
+    crate::wait_for_local_worker(result.as_str().unwrap()).await?;
 
     Ok(Value::Null)
 }
@@ -141,25 +159,25 @@ pub fn network_commands() -> CommandLineInterface {
             CliCommand::new(&api2::node::network::API_METHOD_CREATE_INTERFACE)
                 .fixed_param("node", String::from("localhost"))
                 .arg_param(&["iface"])
-                .completion_cb("iface", pbs_config::network::complete_interface_name)
-                .completion_cb("bridge_ports", pbs_config::network::complete_port_list)
-                .completion_cb("slaves", pbs_config::network::complete_port_list),
+                .completion_cb("iface", proxmox_network_api::complete_interface_name)
+                .completion_cb("bridge_ports", proxmox_network_api::complete_port_list)
+                .completion_cb("slaves", proxmox_network_api::complete_port_list),
         )
         .insert(
             "update",
             CliCommand::new(&api2::node::network::API_METHOD_UPDATE_INTERFACE)
                 .fixed_param("node", String::from("localhost"))
                 .arg_param(&["iface"])
-                .completion_cb("iface", pbs_config::network::complete_interface_name)
-                .completion_cb("bridge_ports", pbs_config::network::complete_port_list)
-                .completion_cb("slaves", pbs_config::network::complete_port_list),
+                .completion_cb("iface", proxmox_network_api::complete_interface_name)
+                .completion_cb("bridge_ports", proxmox_network_api::complete_port_list)
+                .completion_cb("slaves", proxmox_network_api::complete_port_list),
         )
         .insert(
             "remove",
             CliCommand::new(&api2::node::network::API_METHOD_DELETE_INTERFACE)
                 .fixed_param("node", String::from("localhost"))
                 .arg_param(&["iface"])
-                .completion_cb("iface", pbs_config::network::complete_interface_name),
+                .completion_cb("iface", proxmox_network_api::complete_interface_name),
         )
         .insert(
             "revert",
@@ -168,8 +186,7 @@ pub fn network_commands() -> CommandLineInterface {
         )
         .insert(
             "reload",
-            CliCommand::new(&api2::node::network::API_METHOD_RELOAD_NETWORK_CONFIG)
-                .fixed_param("node", String::from("localhost")),
+            CliCommand::new(&API_METHOD_RELOAD_NETWORK_CHANGES),
         );
 
     cmd_def.into()

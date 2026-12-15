@@ -6,11 +6,11 @@ use proxmox_sys::error::SysError;
 use proxmox_uuid::Uuid;
 
 use pbs_datastore::SnapshotReader;
-use pbs_tape::{MediaContentHeader, TapeWrite, PROXMOX_TAPE_BLOCK_SIZE};
+use pbs_tape::{MediaContentHeader, PROXMOX_TAPE_BLOCK_SIZE, TapeWrite};
 
 use crate::tape::file_formats::{
-    SnapshotArchiveHeader, PROXMOX_BACKUP_SNAPSHOT_ARCHIVE_MAGIC_1_1,
-    PROXMOX_BACKUP_SNAPSHOT_ARCHIVE_MAGIC_1_2,
+    PROXMOX_BACKUP_SNAPSHOT_ARCHIVE_MAGIC_1_1, PROXMOX_BACKUP_SNAPSHOT_ARCHIVE_MAGIC_1_2,
+    SnapshotArchiveHeader,
 };
 
 /// Write a set of files as `pxar` archive to the tape
@@ -58,8 +58,11 @@ pub fn tape_write_snapshot_archive<'a>(
             ));
         }
 
-        let mut encoder =
-            pxar::encoder::sync::Encoder::new(PxarTapeWriter::new(writer), &root_metadata)?;
+        let mut encoder = pxar::encoder::sync::Encoder::new(
+            pxar::PxarVariant::Unified(PxarTapeWriter::new(writer)),
+            &root_metadata,
+            None,
+        )?;
 
         for filename in file_list.iter() {
             let mut file = snapshot_reader.open_file(filename).map_err(|err| {
@@ -89,6 +92,7 @@ pub fn tape_write_snapshot_archive<'a>(
             }
         }
         encoder.finish()?;
+        encoder.close()?;
         Ok(())
     });
 
@@ -121,7 +125,7 @@ impl<'a, T: TapeWrite + ?Sized> PxarTapeWriter<'a, T> {
     }
 }
 
-impl<'a, T: TapeWrite + ?Sized> pxar::encoder::SeqWrite for PxarTapeWriter<'a, T> {
+impl<T: TapeWrite + ?Sized> pxar::encoder::SeqWrite for PxarTapeWriter<'_, T> {
     fn poll_seq_write(
         self: Pin<&mut Self>,
         _cx: &mut Context,

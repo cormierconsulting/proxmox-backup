@@ -13,20 +13,20 @@
 ///   to associate drive numbers with drives.
 use std::fs::File;
 
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use serde_json::Value;
 
-use proxmox_router::cli::*;
 use proxmox_router::RpcEnvironment;
+use proxmox_router::cli::*;
 use proxmox_schema::api;
 
-use pbs_api_types::{LtoTapeDrive, ScsiTapeChanger, CHANGER_NAME_SCHEMA, SCSI_CHANGER_PATH_SCHEMA};
+use pbs_api_types::{CHANGER_NAME_SCHEMA, LtoTapeDrive, SCSI_CHANGER_PATH_SCHEMA, ScsiTapeChanger};
 use pbs_config::drive::complete_changer_name;
 use pbs_tape::{
+    ElementStatus,
     linux_list_drives::{complete_changer_path, linux_tape_changer_list},
     sg_pt_changer,
     sgutils2::scsi_inquiry,
-    ElementStatus,
 };
 
 fn get_changer_handle(param: &Value) -> Result<File, Error> {
@@ -290,11 +290,11 @@ fn status(param: Value) -> Result<(), Error> {
 
     for (i, drive) in status.drives.iter().enumerate() {
         let loaded_txt = match drive.loaded_slot {
-            Some(slot) => format!(", Source: {}", slot),
+            Some(slot) => format!(", Source: {slot}"),
             None => String::new(),
         };
         let serial_txt = match drive.drive_serial_number {
-            Some(ref serial) => format!(", Serial: {}", serial),
+            Some(ref serial) => format!(", Serial: {serial}"),
             None => String::new(),
         };
 
@@ -387,7 +387,9 @@ fn scan(param: Value) -> Result<(), Error> {
 }
 
 fn main() -> Result<(), Error> {
-    init_cli_logger("PBS_LOG", "info");
+    proxmox_log::Logger::from_env("PBS_LOG", proxmox_log::LevelFilter::INFO)
+        .stderr()
+        .init()?;
 
     let uid = nix::unistd::Uid::current();
 
@@ -439,7 +441,7 @@ fn main() -> Result<(), Error> {
         );
 
     let mut rpcenv = CliEnvironment::new();
-    rpcenv.set_auth_id(Some(format!("{}@pam", username)));
+    rpcenv.set_auth_id(Some(format!("{username}@pam")));
 
     run_cli_command(cmd_def, rpcenv, None);
 

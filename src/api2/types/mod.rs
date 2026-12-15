@@ -4,9 +4,6 @@ use anyhow::bail;
 
 use proxmox_schema::*;
 
-mod acme;
-pub use acme::*;
-
 // File names: may not contain slashes, may not start with "."
 pub const FILENAME_FORMAT: ApiStringFormat = ApiStringFormat::VerifyFn(|name| {
     if name.starts_with('.') {
@@ -119,14 +116,3 @@ fn test_proxmox_user_id_schema() -> Result<(), anyhow::Error> {
 
     Ok(())
 }
-
-pub const HTTP_PROXY_SCHEMA: Schema =
-    StringSchema::new("HTTP proxy configuration [http://]<host>[:port]")
-        .format(&ApiStringFormat::VerifyFn(|s| {
-            proxmox_http::ProxyConfig::parse_proxy_url(s)?;
-            Ok(())
-        }))
-        .min_length(1)
-        .max_length(128)
-        .type_text("[http://]<host>[:port]")
-        .schema();

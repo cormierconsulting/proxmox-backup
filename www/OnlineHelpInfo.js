@@ -3,17 +3,37 @@ const proxmoxOnlineHelpInfo = {
     "link": "/docs/index.html",
     "title": "Proxmox Backup Server Documentation Index"
   },
+  "client-usage": {
+    "link": "/docs/backup-client.html#client-usage",
+    "title": "Backup Client Usage"
+  },
   "client-repository": {
     "link": "/docs/backup-client.html#client-repository",
     "title": "Backup Repository Locations"
+  },
+  "statically-linked-client": {
+    "link": "/docs/backup-client.html#statically-linked-client",
+    "title": "Statically Linked Backup Client"
+  },
+  "environment-variables": {
+    "link": "/docs/backup-client.html#environment-variables",
+    "title": "Environment Variables"
   },
   "client-creating-backups": {
     "link": "/docs/backup-client.html#client-creating-backups",
     "title": "Creating Backups"
   },
+  "client-change-detection-mode": {
+    "link": "/docs/backup-client.html#client-change-detection-mode",
+    "title": "Change Detection Mode"
+  },
   "client-encryption": {
     "link": "/docs/backup-client.html#client-encryption",
     "title": "Encryption"
+  },
+  "client-restoring-data": {
+    "link": "/docs/backup-client.html#client-restoring-data",
+    "title": "Restoring Data"
   },
   "changing-backup-owner": {
     "link": "/docs/backup-client.html#changing-backup-owner",
@@ -39,6 +59,10 @@ const proxmoxOnlineHelpInfo = {
     "link": "/docs/configuration-files.html#notifications-cfg",
     "title": "``notifications.cfg``"
   },
+  "notifications-priv-cfg": {
+    "link": "/docs/configuration-files.html#notifications-priv-cfg",
+    "title": "``notifications-priv.cfg``"
+  },
   "faq-support-table": {
     "link": "/docs/faq.html#faq-support-table",
     "title": "How long will my Proxmox Backup Server version be supported?"
@@ -50,6 +74,30 @@ const proxmoxOnlineHelpInfo = {
   "pxar-format": {
     "link": "/docs/file-formats.html#pxar-format",
     "title": "Proxmox File Archive Format (``.pxar``)"
+  },
+  "pxar-meta-format": {
+    "link": "/docs/file-formats.html#pxar-meta-format",
+    "title": "Proxmox File Archive Format - Meta (``.mpxar``)"
+  },
+  "ppxar-format": {
+    "link": "/docs/file-formats.html#ppxar-format",
+    "title": "Proxmox File Archive Format - Payload (``.ppxar``)"
+  },
+  "pcat1-format": {
+    "link": "/docs/file-formats.html#pcat1-format",
+    "title": "Proxmox Catalog File Format (``.pcat1``)"
+  },
+  "pcat1-catalog-data": {
+    "link": "/docs/file-formats.html#pcat1-catalog-data",
+    "title": "Catalog Data Tables"
+  },
+  "pcat1-entry-layout": {
+    "link": "/docs/file-formats.html#pcat1-entry-layout",
+    "title": "Catalog Table Entries"
+  },
+  "pcat1-entry-types": {
+    "link": "/docs/file-formats.html#pcat1-entry-types",
+    "title": "Entry Types:"
   },
   "data-blob-format": {
     "link": "/docs/file-formats.html#data-blob-format",
@@ -63,17 +111,77 @@ const proxmoxOnlineHelpInfo = {
     "link": "/docs/file-formats.html#dynamic-index-format",
     "title": "Dynamic Index Format (``.didx``)"
   },
+  "consent-banner": {
+    "link": "/docs/gui.html#consent-banner",
+    "title": "Consent Banner"
+  },
+  "minimum-system-requirements": {
+    "link": "/docs/system-requirements.html#minimum-system-requirements",
+    "title": "Minimum Server Requirements, for Evaluation"
+  },
+  "installation-medium": {
+    "link": "/docs/installation-media.html#installation-medium",
+    "title": "Installation Medium"
+  },
+  "install-pbs": {
+    "link": "/docs/installation.html#install-pbs",
+    "title": "Server Installation"
+  },
+  "using-the-installer": {
+    "link": "/docs/using-the-installer.html#using-the-installer",
+    "title": "Install `Proxmox Backup`_ Server using the Installer"
+  },
+  "advanced-lvm-options": {
+    "link": "/docs/using-the-installer.html#advanced-lvm-options",
+    "title": "Advanced LVM Configuration Options"
+  },
+  "advanced-zfs-options": {
+    "link": "/docs/using-the-installer.html#advanced-zfs-options",
+    "title": "Advanced ZFS Configuration Options"
+  },
+  "advanced-network-options": {
+    "link": "/docs/using-the-installer.html#advanced-network-options",
+    "title": "Advanced Network Configuration Options"
+  },
+  "nomodeset-kernel-param": {
+    "link": "/docs/using-the-installer.html#nomodeset-kernel-param",
+    "title": "Adding the ``nomodeset`` Kernel Parameter"
+  },
+  "install-pbs-unattended": {
+    "link": "/docs/installation.html#install-pbs-unattended",
+    "title": "Install `Proxmox Backup`_ Server Unattended"
+  },
+  "install-pbs-on-debian": {
+    "link": "/docs/installation.html#install-pbs-on-debian",
+    "title": "Install `Proxmox Backup`_ Server on Debian"
+  },
+  "install-pbs-on-pve": {
+    "link": "/docs/installation.html#install-pbs-on-pve",
+    "title": "Install Proxmox Backup Server on `Proxmox VE`_"
+  },
+  "install-pbc": {
+    "link": "/docs/installation.html#install-pbc",
+    "title": "Client Installation"
+  },
   "sysadmin-package-repositories": {
     "link": "/docs/installation.html#sysadmin-package-repositories",
     "title": "Debian Package Repositories"
   },
-  "package-repos-secure-apt": {
-    "link": "/docs/installation.html#package-repos-secure-apt",
-    "title": "SecureApt"
+  "package-repos-repository-formats": {
+    "link": "/docs/installation.html#package-repos-repository-formats",
+    "title": "Repository Formats"
+  },
+  "package-repos-debian-base-repositories": {
+    "link": "/docs/installation.html#package-repos-debian-base-repositories",
+    "title": "Debian Base Repositories"
   },
   "sysadmin-package-repos-enterprise": {
     "link": "/docs/installation.html#sysadmin-package-repos-enterprise",
     "title": "`Proxmox Backup`_ Enterprise Repository"
+  },
+  "package-repositories-dbgsym": {
+    "link": "/docs/installation.html#package-repositories-dbgsym",
+    "title": "`Proxmox Backup`_ Debug Symbol Repository"
   },
   "package-repositories-client-only": {
     "link": "/docs/installation.html#package-repositories-client-only",
@@ -82,6 +190,10 @@ const proxmoxOnlineHelpInfo = {
   "package-repositories-client-only-apt": {
     "link": "/docs/installation.html#package-repositories-client-only-apt",
     "title": "APT-based Proxmox Backup Client Repository"
+  },
+  "package-repos-secure-apt": {
+    "link": "/docs/installation.html#package-repos-secure-apt",
+    "title": "SecureApt"
   },
   "node-options-http-proxy": {
     "link": "/docs/installation.html#node-options-http-proxy",
@@ -106,6 +218,10 @@ const proxmoxOnlineHelpInfo = {
   "maintenance-gc": {
     "link": "/docs/maintenance.html#maintenance-gc",
     "title": "Garbage Collection"
+  },
+  "gc-background": {
+    "link": "/docs/maintenance.html#gc-background",
+    "title": "GC Background"
   },
   "maintenance-verification": {
     "link": "/docs/maintenance.html#maintenance-verification",
@@ -143,6 +259,18 @@ const proxmoxOnlineHelpInfo = {
     "link": "/docs/network-management.html#sysadmin-traffic-control",
     "title": "Traffic Control"
   },
+  "network-override-device-names": {
+    "link": "/docs/network-management.html#network-override-device-names",
+    "title": "Overriding network device names"
+  },
+  "notifications": {
+    "link": "/docs/notifications.html#notifications",
+    "title": "Notifications"
+  },
+  "notification-targets": {
+    "link": "/docs/notifications.html#notification-targets",
+    "title": "Notification Targets"
+  },
   "notification-targets-sendmail": {
     "link": "/docs/notifications.html#notification-targets-sendmail",
     "title": "Sendmail"
@@ -155,13 +283,29 @@ const proxmoxOnlineHelpInfo = {
     "link": "/docs/notifications.html#notification-targets-gotify",
     "title": "Gotify"
   },
+  "notification-targets-webhook": {
+    "link": "/docs/notifications.html#notification-targets-webhook",
+    "title": "Webhook"
+  },
   "notification-matchers": {
     "link": "/docs/notifications.html#notification-matchers",
     "title": "Notification Matchers"
   },
+  "notification-match-expression-reference": {
+    "link": "/docs/notifications.html#notification-match-expression-reference",
+    "title": "Match Expression Reference"
+  },
   "notification-events": {
     "link": "/docs/notifications.html#notification-events",
     "title": "Notification Events"
+  },
+  "notification-mode": {
+    "link": "/docs/notifications.html#notification-mode",
+    "title": "Notification Mode"
+  },
+  "s3-notification-thresholds": {
+    "link": "/docs/notifications.html#s3-notification-thresholds",
+    "title": "Notification Thresholds and Reset Schedule (S3 Datastores Only)"
   },
   "pve-integration": {
     "link": "/docs/pve-integration.html#pve-integration",
@@ -179,9 +323,25 @@ const proxmoxOnlineHelpInfo = {
     "link": "/docs/storage.html#storage-datastore-create",
     "title": "Creating a Datastore"
   },
+  "datastore-s3-backend": {
+    "link": "/docs/storage.html#datastore-s3-backend",
+    "title": "Datastores with S3 Backend"
+  },
+  "datastore-s3-endpoint-examples": {
+    "link": "/docs/storage.html#datastore-s3-endpoint-examples",
+    "title": "S3 Datastore Backend Configuration Examples"
+  },
   "storage-namespaces": {
     "link": "/docs/storage.html#storage-namespaces",
     "title": "Backup Namespaces"
+  },
+  "storage-move-namespaces-groups": {
+    "link": "/docs/storage.html#storage-move-namespaces-groups",
+    "title": "Moving Namespaces and Groups"
+  },
+  "datastore-options": {
+    "link": "/docs/storage.html#datastore-options",
+    "title": "Options"
   },
   "datastore-tuning-options": {
     "link": "/docs/storage.html#datastore-tuning-options",
@@ -198,6 +358,10 @@ const proxmoxOnlineHelpInfo = {
   "chapter-zfs": {
     "link": "/docs/sysadmin.html#chapter-zfs",
     "title": "ZFS on Linux"
+  },
+  "zfs-swap": {
+    "link": "/docs/sysadmin.html#zfs-swap",
+    "title": "Swap on ZFS"
   },
   "local-zfs-special-device": {
     "link": "/docs/sysadmin.html#local-zfs-special-device",
@@ -339,6 +503,10 @@ const proxmoxOnlineHelpInfo = {
     "link": "/docs/tape-backup.html#tape-backup",
     "title": "Tape Backup"
   },
+  "tape-supported-hardware": {
+    "link": "/docs/tape-backup.html#tape-supported-hardware",
+    "title": "Supported Hardware"
+  },
   "tape-changer-config": {
     "link": "/docs/tape-backup.html#tape-changer-config",
     "title": "Tape changers"
@@ -355,6 +523,10 @@ const proxmoxOnlineHelpInfo = {
     "link": "/docs/tape-backup.html#tape-backup-job-config",
     "title": "Tape Backup Jobs"
   },
+  "tape-key-management": {
+    "link": "/docs/tape-backup.html#tape-key-management",
+    "title": "Encryption Key Management"
+  },
   "tape-restore-encryption-key": {
     "link": "/docs/tape-backup.html#tape-restore-encryption-key",
     "title": "Restoring Encryption Keys"
@@ -362,6 +534,18 @@ const proxmoxOnlineHelpInfo = {
   "tech-design-overview": {
     "link": "/docs/technical-overview.html#tech-design-overview",
     "title": "Technical Overview"
+  },
+  "change-detection-mode-legacy": {
+    "link": "/docs/technical-overview.html#change-detection-mode-legacy",
+    "title": "Legacy Mode"
+  },
+  "change-detection-mode-data": {
+    "link": "/docs/technical-overview.html#change-detection-mode-data",
+    "title": "Data Mode"
+  },
+  "change-detection-mode-metadata": {
+    "link": "/docs/technical-overview.html#change-detection-mode-metadata",
+    "title": "Metadata Mode"
   },
   "terms": {
     "link": "/docs/terminology.html#terms",
@@ -402,6 +586,14 @@ const proxmoxOnlineHelpInfo = {
   "user-tfa-lockout": {
     "link": "/docs/user-management.html#user-tfa-lockout",
     "title": "Limits and Lockout of Two-Factor Authentication"
+  },
+  "user-realms-pam": {
+    "link": "/docs/user-management.html#user-realms-pam",
+    "title": "Linux PAM"
+  },
+  "user-realms-pbs": {
+    "link": "/docs/user-management.html#user-realms-pbs",
+    "title": "Proxmox Backup authentication server"
   },
   "user-realms-ldap": {
     "link": "/docs/user-management.html#user-realms-ldap",

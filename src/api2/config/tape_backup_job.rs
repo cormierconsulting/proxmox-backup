@@ -1,17 +1,19 @@
 use ::serde::{Deserialize, Serialize};
 use anyhow::Error;
-use hex::FromHex;
 use serde_json::Value;
 
-use proxmox_router::{http_bail, Permission, Router, RpcEnvironment};
+use proxmox_router::{Permission, Router, RpcEnvironment, http_bail};
 use proxmox_schema::{api, param_bail};
 
 use pbs_api_types::{
-    Authid, TapeBackupJobConfig, TapeBackupJobConfigUpdater, JOB_ID_SCHEMA, PRIV_TAPE_AUDIT,
-    PRIV_TAPE_MODIFY, PROXMOX_CONFIG_DIGEST_SCHEMA,
+    Authid, JOB_ID_SCHEMA, PRIV_TAPE_AUDIT, PRIV_TAPE_MODIFY, PROXMOX_CONFIG_DIGEST_SCHEMA,
+    TapeBackupJobConfig, TapeBackupJobConfigUpdater,
 };
 
 use pbs_config::CachedUserInfo;
+
+use crate::api2::tape::check_tape_backup_permission;
+use crate::tape::assert_datastore_type;
 
 #[api(
     input: {
@@ -69,13 +71,19 @@ pub fn list_tape_backup_jobs(
 /// Create a new tape backup job.
 pub fn create_tape_backup_job(
     job: TapeBackupJobConfig,
-    _rpcenv: &mut dyn RpcEnvironment,
+    rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<(), Error> {
+    assert_datastore_type(&job.setup.store)?;
+
+    let auth_id: Authid = rpcenv.get_auth_id().unwrap().parse()?;
+
+    check_tape_backup_permission(&auth_id, &job.setup)?;
+
     let _lock = pbs_config::tape_job::lock()?;
 
     let (mut config, _digest) = pbs_config::tape_job::config()?;
 
-    if config.sections.get(&job.id).is_some() {
+    if config.sections.contains_key(&job.id) {
         param_bail!("id", "job '{}' already exists.", job.id);
     }
 
@@ -140,6 +148,8 @@ pub enum DeletableProperty {
     MaxDepth,
     /// Delete the 'ns' property
     Ns,
+    /// Delete the 'worker-threads' property
+    WorkerThreads,
 }
 
 #[api(
@@ -177,17 +187,18 @@ pub fn update_tape_backup_job(
     update: TapeBackupJobConfigUpdater,
     delete: Option<Vec<DeletableProperty>>,
     digest: Option<String>,
+    rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<(), Error> {
+    if let Some(store) = &update.setup.store {
+        assert_datastore_type(store)?;
+    }
     let _lock = pbs_config::tape_job::lock()?;
 
     let (mut config, expected_digest) = pbs_config::tape_job::config()?;
 
     let mut data: TapeBackupJobConfig = config.lookup("backup", &id)?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     if let Some(delete) = delete {
         for delete_prop in delete {
@@ -221,6 +232,9 @@ pub fn update_tape_backup_job(
                 }
                 DeletableProperty::Ns => {
                     data.setup.ns = None;
+                }
+                DeletableProperty::WorkerThreads => {
+                    data.setup.worker_threads = None;
                 }
             }
         }
@@ -260,6 +274,13 @@ pub fn update_tape_backup_job(
     if update.setup.max_depth.is_some() {
         data.setup.max_depth = update.setup.max_depth;
     }
+    if update.setup.worker_threads.is_some() {
+        data.setup.worker_threads = update.setup.worker_threads;
+    }
+
+    // scheduled runs use root@pam, so the modifying user must be able to run the resulting job
+    let auth_id: Authid = rpcenv.get_auth_id().unwrap().parse()?;
+    check_tape_backup_permission(&auth_id, &data.setup)?;
 
     let schedule_changed = data.schedule != update.schedule;
     if update.schedule.is_some() {
@@ -313,10 +334,7 @@ pub fn delete_tape_backup_job(
 
     let (mut config, expected_digest) = pbs_config::tape_job::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     match config.lookup::<TapeBackupJobConfig>("backup", &id) {
         Ok(_job) => {

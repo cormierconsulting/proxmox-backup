@@ -40,6 +40,16 @@ Proxmox Backup Server supports various languages and authentication back ends
 .. note:: For convenience, you can save the username on the client side, by
   selecting the "Save User name" checkbox at the bottom of the window.
 
+.. _consent_banner:
+
+Consent Banner
+^^^^^^^^^^^^^^
+
+A custom consent banner that has to be accepted before login can be configured
+in **Configuration -> Other -> General -> Consent Text**. If there is no
+content, the consent banner will not be displayed. The text will be stored as a
+base64 string in the ``/etc/proxmox-backup/node.cfg`` config file.
+
 
 GUI Overview
 ------------
@@ -83,9 +93,15 @@ WebAuthn, and HTTP proxy configuration. It also contains the following
 subsections:
 
 * **Access Control**: Add and manage users, API tokens, and the permissions
-  associated with these items
-* **Remotes**: Add, edit and remove remotes (see :term:`Remote`)
+  associated with these items.
+* **Remotes**: Add, edit and remove remotes (see :term:`Remote`).
+* **S3 Endpoints**: Add, edit and remove S3 endpoints to be used by datastores.
+* **Traffic Control**: Manage rules for traffic limits on users, networks and
+  timeframes.
 * **Certificates**: Manage ACME accounts and create SSL certificates.
+* **Encryptioin Keys**: Manage encryption keys for tape backups and sync jobs.
+* **Notifications**: Configure notification targets and control when
+  notifications should be send by defining match rules.
 * **Subscription**: Upload a subscription key, view subscription status and
   access a text-based system report.
 
@@ -107,6 +123,7 @@ tasks and information. These are:
 * **Updates**: An interface for upgrading packages
 * **Repositories**: An interface for configuring APT repositories
 * **Syslog**: View log messages from the server
+* **Access Log**: View the requests to the API and statistics about them
 * **Tasks**: Task history with multiple filter options
 
 .. image:: images/screenshots/pbs-gui-disks.png

@@ -1,8 +1,7 @@
-use anyhow::{bail, format_err, Error};
-use hex::FromHex;
+use anyhow::{Error, bail, format_err};
 use serde_json::Value;
 
-use proxmox_router::{http_bail, ApiMethod, Permission, Router, RpcEnvironment};
+use proxmox_router::{ApiMethod, Permission, Router, RpcEnvironment, http_bail};
 use proxmox_schema::{api, param_bail};
 
 use pbs_api_types::{
@@ -16,7 +15,7 @@ use pbs_config::open_backup_lockfile;
 use pbs_key_config::KeyConfig;
 
 use crate::tape::encryption_keys::{
-    insert_key, load_key_configs, load_keys, save_key_configs, save_keys, TAPE_KEYS_LOCKFILE,
+    TAPE_KEYS_LOCKFILE, insert_key, load_key_configs, load_keys, save_key_configs, save_keys,
 };
 
 #[api(
@@ -115,10 +114,7 @@ pub fn change_passphrase(
 
     let (mut config_map, expected_digest) = load_key_configs()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     let key_config = match config_map.get(&fingerprint) {
         Some(key_config) => key_config,
@@ -313,10 +309,7 @@ pub fn delete_key(
     let (mut config_map, expected_digest) = load_key_configs()?;
     let (mut key_map, _) = load_keys()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     match config_map.get(&fingerprint) {
         Some(_) => {

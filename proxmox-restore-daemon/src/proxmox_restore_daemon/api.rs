@@ -1,29 +1,33 @@
-///! File-restore API running inside the restore VM
+//! File-restore API running inside the restore VM
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use futures::FutureExt;
+use hyper::body::Incoming;
 use hyper::http::request::Parts;
-use hyper::{header, Body, Response, StatusCode};
+use hyper::{Response, StatusCode, header};
 use log::error;
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use pathpatterns::{MatchEntry, MatchPattern, MatchType, Pattern};
 use proxmox_compression::{tar::tar_directory, zip::zip_directory, zstd::ZstdEncoder};
+use proxmox_http::Body;
 use proxmox_router::{
-    list_subdirs_api_method, ApiHandler, ApiMethod, ApiResponseFuture, Permission, Router,
-    RpcEnvironment, SubdirMap,
+    ApiHandler, ApiMethod, ApiResponseFuture, Permission, Router, RpcEnvironment, SubdirMap,
+    list_subdirs_api_method,
 };
 use proxmox_schema::*;
 use proxmox_sortable_macro::sortable;
 use proxmox_sys::fs::read_subdir;
 
 use pbs_api_types::file_restore::{FileRestoreFormat, RestoreDaemonStatus};
-use pbs_client::pxar::{create_archive, Flags, PxarCreateOptions, ENCODER_MAX_ENTRIES};
+use pbs_client::pxar::{
+    ENCODER_MAX_ENTRIES, Flags, PxarCreateOptions, PxarWriters, create_archive,
+};
 use pbs_datastore::catalog::{ArchiveEntry, DirEntryAttribute};
 use pbs_tools::json::required_string_param;
 
@@ -97,7 +101,7 @@ fn stop() {
     use nix::sys::reboot;
     println!("/stop called, shutting down");
     let err = reboot::reboot(reboot::RebootMode::RB_POWER_OFF).unwrap_err();
-    println!("'reboot' syscall failed: {}", err);
+    println!("'reboot' syscall failed: {err}");
     std::process::exit(1);
 }
 
@@ -110,13 +114,16 @@ fn get_dir_entry(path: &Path) -> Result<DirEntryAttribute, Error> {
             size: stat.st_size as u64,
             mtime: stat.st_mtime,
         },
-        libc::S_IFDIR => DirEntryAttribute::Directory { start: 0 },
+        libc::S_IFDIR => DirEntryAttribute::Directory {
+            start: 0,
+            reader_bounds: 0..0,
+        },
         _ => bail!("unsupported file type: {}", stat.st_mode),
     })
 }
 
 #[api(
-    streaming: true,
+    serializing: true,
     input: {
         properties: {
             "path": {
@@ -141,7 +148,7 @@ fn list(
 
     let mut res = Vec::new();
 
-    let param_path = base64::decode(path)?;
+    let param_path = proxmox_base64::decode(path)?;
     let mut path = param_path.clone();
     if let Some(b'/') = path.last() {
         path.pop();
@@ -171,7 +178,7 @@ fn list(
                             // ignore '.' and '..'
                             match path.components().next().unwrap() {
                                 std::path::Component::CurDir | std::path::Component::ParentDir => {
-                                    continue
+                                    continue;
                                 }
                                 _ => {}
                             }
@@ -215,7 +222,10 @@ fn list(
                 res.push(ArchiveEntry::new_with_size(
                     &c_path[..],
                     // this marks the beginning of a filesystem, i.e. '/', so this is a Directory
-                    Some(&DirEntryAttribute::Directory { start: 0 }),
+                    Some(&DirEntryAttribute::Directory {
+                        start: 0,
+                        reader_bounds: 0..0,
+                    }),
                     c.1,
                 ));
             }
@@ -251,7 +261,7 @@ pub const API_METHOD_EXTRACT: ApiMethod = ApiMethod::new(
             (
                 "zstd",
                 true,
-                &BooleanSchema::new(concat!("if true, zstd compresses the result.",))
+                &BooleanSchema::new("if true, zstd compresses the result.")
                     .default(false)
                     .schema()
             ),
@@ -262,7 +272,7 @@ pub const API_METHOD_EXTRACT: ApiMethod = ApiMethod::new(
 
 fn extract(
     _parts: Parts,
-    _req_body: Body,
+    _req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     _rpcenv: Box<dyn RpcEnvironment>,
@@ -278,7 +288,7 @@ fn extract(
         };
 
         let path = required_string_param(&param, "path")?;
-        let mut path = base64::decode(path)?;
+        let mut path = proxmox_base64::decode(path)?;
         if let Some(b'/') = path.last() {
             path.pop();
         }
@@ -358,11 +368,21 @@ fn extract(
                         patterns,
                         skip_lost_and_found: false,
                         skip_e2big_xattr: false,
+                        previous_ref: None,
+                        max_cache_size: None,
                     };
 
-                    let pxar_writer = TokioWriter::new(writer);
-                    create_archive(dir, pxar_writer, Flags::DEFAULT, |_| Ok(()), None, options)
-                        .await
+                    let pxar_writer = pxar::PxarVariant::Unified(TokioWriter::new(writer));
+                    create_archive(
+                        dir,
+                        PxarWriters::new(pxar_writer, None),
+                        Flags::DEFAULT,
+                        |_| Ok(()),
+                        options,
+                        None,
+                        None,
+                    )
+                    .await
                 }
                 .await;
                 if let Err(err) = result {

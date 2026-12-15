@@ -12,14 +12,14 @@
 /// - support tape alert flags
 /// - support volume statistics
 /// - read cartridge memory
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use serde_json::Value;
 
-use proxmox_router::cli::*;
 use proxmox_router::RpcEnvironment;
-use proxmox_schema::{api, ArraySchema, IntegerSchema, Schema, StringSchema};
+use proxmox_router::cli::*;
+use proxmox_schema::{ArraySchema, IntegerSchema, Schema, StringSchema, api};
 
-use pbs_api_types::{LtoTapeDrive, DRIVE_NAME_SCHEMA, LTO_DRIVE_PATH_SCHEMA};
+use pbs_api_types::{DRIVE_NAME_SCHEMA, LTO_DRIVE_PATH_SCHEMA, LtoTapeDrive};
 use pbs_config::drive::complete_drive_name;
 use pbs_tape::{
     linux_list_drives::{complete_drive_path, lto_tape_device_list, open_lto_tape_device},
@@ -28,17 +28,17 @@ use pbs_tape::{
 
 pub const FILE_MARK_COUNT_SCHEMA: Schema = IntegerSchema::new("File mark count.")
     .minimum(1)
-    .maximum(i32::MAX as isize)
+    .maximum(i32::MAX as i64)
     .schema();
 
 pub const FILE_MARK_POSITION_SCHEMA: Schema = IntegerSchema::new("File mark position (0 is BOT).")
     .minimum(0)
-    .maximum(i32::MAX as isize)
+    .maximum(i32::MAX as i64)
     .schema();
 
 pub const RECORD_COUNT_SCHEMA: Schema = IntegerSchema::new("Record count.")
     .minimum(1)
-    .maximum(i32::MAX as isize)
+    .maximum(i32::MAX as i64)
     .schema();
 
 pub const DRIVE_OPTION_SCHEMA: Schema =
@@ -278,9 +278,7 @@ fn tape_alert_flags(param: Value) -> Result<(), Error> {
     let output_format = get_output_format(&param);
 
     let mut handle = get_tape_handle(&param)?;
-    let result = handle
-        .tape_alert_flags()
-        .map(|flags| format!("{:?}", flags));
+    let result = handle.tape_alert_flags().map(|flags| format!("{flags:?}"));
 
     if output_format == "json-pretty" {
         let result = result.map_err(|err: Error| err.to_string());
@@ -299,7 +297,7 @@ fn tape_alert_flags(param: Value) -> Result<(), Error> {
     }
 
     let flags = result?;
-    println!("Tape Alert Flags: {}", flags);
+    println!("Tape Alert Flags: {flags}");
 
     Ok(())
 }
@@ -799,7 +797,9 @@ fn options(
 }
 
 fn main() -> Result<(), Error> {
-    init_cli_logger("PBS_LOG", "info");
+    proxmox_log::Logger::from_env("PBS_LOG", proxmox_log::LevelFilter::INFO)
+        .stderr()
+        .init()?;
 
     let uid = nix::unistd::Uid::current();
 
@@ -840,7 +840,7 @@ fn main() -> Result<(), Error> {
         .insert("weof", std_cmd(&API_METHOD_WEOF).arg_param(&["count"]));
 
     let mut rpcenv = CliEnvironment::new();
-    rpcenv.set_auth_id(Some(format!("{}@pam", username)));
+    rpcenv.set_auth_id(Some(format!("{username}@pam")));
 
     run_cli_command(cmd_def, rpcenv, None);
 

@@ -1,19 +1,20 @@
-use anyhow::{bail, Error};
-use hex::FromHex;
+use anyhow::{Error, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{to_value, Value};
+use serde_json::{Value, to_value};
 
 use proxmox_router::{ApiMethod, Permission, Router, RpcEnvironment};
 use proxmox_schema::api;
 
 use pbs_api_types::{
-    Authid, BondXmitHashPolicy, Interface, LinuxBondMode, NetworkConfigMethod,
-    NetworkInterfaceType, CIDR_V4_SCHEMA, CIDR_V6_SCHEMA, IP_V4_SCHEMA, IP_V6_SCHEMA,
-    NETWORK_INTERFACE_ARRAY_SCHEMA, NETWORK_INTERFACE_LIST_SCHEMA, NETWORK_INTERFACE_NAME_SCHEMA,
-    NODE_SCHEMA, PRIV_SYS_AUDIT, PRIV_SYS_MODIFY, PROXMOX_CONFIG_DIGEST_SCHEMA,
+    Authid, NODE_SCHEMA, PRIV_SYS_AUDIT, PRIV_SYS_MODIFY, PROXMOX_CONFIG_DIGEST_SCHEMA,
 };
-use pbs_config::network::{
-    self, parse_vlan_id_from_name, parse_vlan_raw_device_from_name, NetworkConfig,
+
+use proxmox_network_api::{
+    self as network, BondXmitHashPolicy, CIDR_V4_SCHEMA, CIDR_V6_SCHEMA, IFUPDOWN2_COMMENT_SCHEMA,
+    IFUPDOWN2_COMMENT6_SCHEMA, IP_V4_SCHEMA, IP_V6_SCHEMA, Interface, LinuxBondMode,
+    NETWORK_INTERFACE_ARRAY_SCHEMA, NETWORK_INTERFACE_LIST_SCHEMA, NETWORK_INTERFACE_NAME_SCHEMA,
+    NetworkConfig, NetworkConfigMethod, NetworkInterfaceType, parse_vlan_id_from_name,
+    parse_vlan_raw_device_from_name,
 };
 
 use proxmox_rest_server::WorkerTask;
@@ -192,13 +193,11 @@ pub fn read_interface(iface: String) -> Result<Value, Error> {
                 optional: true,
             },
             comments: {
-                description: "Comments (inet, may span multiple lines)",
-                type: String,
+                schema: IFUPDOWN2_COMMENT_SCHEMA,
                 optional: true,
             },
             comments6: {
-                description: "Comments (inet5, may span multiple lines)",
-                type: String,
+                schema: IFUPDOWN2_COMMENT6_SCHEMA,
                 optional: true,
             },
             cidr: {
@@ -376,7 +375,9 @@ pub fn create_interface(
                 }
                 if bond_xmit_hash_policy.is_some() {
                     if mode != LinuxBondMode::Ieee802_3ad && mode != LinuxBondMode::BalanceXor {
-                        bail!("bond_xmit_hash_policy is only valid with LACP(802.3ad) or balance-xor mode");
+                        bail!(
+                            "bond_xmit_hash_policy is only valid with LACP(802.3ad) or balance-xor mode"
+                        );
                     }
                     interface.bond_xmit_hash_policy = bond_xmit_hash_policy;
                 }
@@ -497,13 +498,11 @@ pub enum DeletableProperty {
                 optional: true,
             },
             comments: {
-                description: "Comments (inet, may span multiple lines)",
-                type: String,
+                schema: IFUPDOWN2_COMMENT_SCHEMA,
                 optional: true,
             },
             comments6: {
-                description: "Comments (inet5, may span multiple lines)",
-                type: String,
+                schema: IFUPDOWN2_COMMENT6_SCHEMA,
                 optional: true,
             },
             cidr: {
@@ -611,10 +610,7 @@ pub fn update_interface(
 
     let (mut config, expected_digest) = network::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     if gateway.is_some() {
         check_duplicate_gateway_v4(&config, &iface)?;
@@ -781,7 +777,7 @@ pub fn update_interface(
 
     if interface.cidr6.is_some() || interface.gateway6.is_some() {
         interface.method6 = Some(NetworkConfigMethod::Static);
-    } else {
+    } else if interface.method6.is_none() {
         interface.method6 = Some(NetworkConfigMethod::Manual);
     }
 
@@ -823,10 +819,7 @@ pub fn delete_interface(iface: String, digest: Option<String>) -> Result<(), Err
 
     let (mut config, expected_digest) = network::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     let _interface = config.lookup(&iface)?; // check if interface exists
 

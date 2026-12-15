@@ -1,27 +1,29 @@
-{{#if id ~}}
-Job ID:     {{id}}
+{{#if job-id~}}
+Job ID:     {{job-id}}
 {{/if~}}
-Datastore:  {{job.store}}
-Tape Pool:  {{job.pool}}
-Tape Drive: {{job.drive}}
+Datastore:  {{datastore}}
+Tape Pool:  {{tape-pool}}
+Tape Drive: {{tape-drive}}
 
-{{#if snapshot-list ~}}
+{{#if snapshot-list}}
 Snapshots included:
+{{#each snapshot-list}}
+  {{this}}
+{{/each}}
 
-{{#each snapshot-list~}}
-{{this}}
-{{/each~}}
 {{/if}}
-Duration: {{job-duration}}
-{{#if used-tapes }}
+Duration: {{duration job-duration}}
+
+{{#if used-tapes-list}}
 Used Tapes:
-{{#each used-tapes~}}
-{{this}}
-{{/each~}}
+{{#each used-tapes-list}}
+  {{this}}
+{{/each}}
+
 {{/if}}
 Tape Backup successful.
 
 
 Please visit the web interface for further details:
 
-<https://{{fqdn}}:{{port}}/#DataStore-{{job.store}}>
+<{{base-url}}/#DataStore-{{datastore}}>

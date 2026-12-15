@@ -1,7 +1,7 @@
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use serde_json::Value;
 
-use proxmox_router::{cli::*, ApiHandler, RpcEnvironment};
+use proxmox_router::{ApiHandler, RpcEnvironment, cli::*};
 use proxmox_schema::api;
 
 use proxmox_backup::api2;
@@ -36,7 +36,7 @@ fn list_acls(param: Value, rpcenv: &mut dyn RpcEnvironment) -> Result<Value, Err
         if ugid_type == "user" {
             Ok(ugid.to_string())
         } else if ugid_type == "group" {
-            Ok(format!("@{}", ugid))
+            Ok(format!("@{ugid}"))
         } else {
             bail!("render_ugid: got unknown ugid_type");
         }

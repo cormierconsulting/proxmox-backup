@@ -1,13 +1,13 @@
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use hyper::Method;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use std::collections::HashMap;
 
-use proxmox_router::{cli::*, ApiHandler, ApiMethod, RpcEnvironment, SubRoute};
+use proxmox_router::{ApiHandler, ApiMethod, RpcEnvironment, SubRoute, cli::*};
 use proxmox_schema::format::DocumentationFormat;
-use proxmox_schema::{api, ApiType, ParameterSchema, Schema};
+use proxmox_schema::{ApiType, ParameterSchema, Schema, api};
 
 use pbs_api_types::PROXMOX_UPID_REGEX;
 use pbs_client::view_task_result;
@@ -54,7 +54,7 @@ async fn complete_api_path_do(mut complete_me: &str, capability: Option<&str>) -
         _ => "root@pam".to_string(),
     };
     let mut rpcenv = CliEnvironment::new();
-    rpcenv.set_auth_id(Some(format!("{}@pam", username)));
+    rpcenv.set_auth_id(Some(format!("{username}@pam")));
 
     while let Ok(children) = get_api_children(lookup_path.clone(), &mut rpcenv).await {
         let old_len = list.len();
@@ -63,7 +63,7 @@ async fn complete_api_path_do(mut complete_me: &str, capability: Option<&str>) -
             let caps = entry.capabilities;
 
             if filter.is_empty() || name.starts_with(filter) {
-                let mut path = format!("{}{}", lookup_path, name);
+                let mut path = format!("{lookup_path}{name}");
                 if caps.contains('D') {
                     path.push('/');
                     list.push(path.clone());
@@ -79,7 +79,7 @@ async fn complete_api_path_do(mut complete_me: &str, capability: Option<&str>) -
 
         if list.len() == 1 && old_len != 1 && list[0].ends_with('/') {
             // we added only one match and it was a directory, lookup again
-            lookup_path = list[0].clone();
+            lookup_path.clone_from(&list[0]);
             filter = "";
             continue;
         }
@@ -152,16 +152,24 @@ fn merge_parameters(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    if let Some(Value::Object(map)) = param {
-        param_list.extend(map.into_iter().map(|(k, v)| {
-            (
-                k,
-                match v {
-                    Value::String(s) => s,
-                    _ => unreachable!(), // we're in the CLI
-                },
-            )
-        }));
+    if let Some(param) = param {
+        let Value::Object(map) = param else {
+            bail!("expected the parameters as an object, got '{param}'");
+        };
+        for (key, value) in map {
+            // the command line parser collects the values of a parameter that is given
+            // more than once in an array
+            let values = match value {
+                Value::Array(values) => values,
+                value => vec![value],
+            };
+            for value in values {
+                let Value::String(text) = value else {
+                    bail!("parameter '{key}': expected a string, got '{value}'");
+                };
+                param_list.push((key.clone(), text));
+            }
+        }
     }
 
     let params = schema.parse_parameter_strings(&param_list, true)?;
@@ -226,13 +234,17 @@ async fn call_api_code(
         nix::unistd::setuid(backup_user.uid)?;
     }
     match method.handler {
-        ApiHandler::StreamingSync(handler) => {
+        ApiHandler::SerializingSync(handler) => {
             let res = (handler)(params, method, rpcenv)?.to_value()?;
             Ok(res)
         }
-        ApiHandler::StreamingAsync(handler) => {
+        ApiHandler::SerializingAsync(handler) => {
             let res = (handler)(params, method, rpcenv).await?.to_value()?;
             Ok(res)
+        }
+        ApiHandler::StreamSync(handler) => (handler)(params, method, rpcenv)?.try_collect(),
+        ApiHandler::StreamAsync(handler) => {
+            (handler)(params, method, rpcenv).await?.try_collect().await
         }
         ApiHandler::AsyncHttp(_handler) => {
             bail!("not implemented");
@@ -350,7 +362,7 @@ async fn usage(
         let skip_params: Vec<&str> = uri_params.keys().map(|s| &**s).collect();
 
         let cmd = CliCommand::new(info);
-        let prefix = format!("USAGE: {} {} {}", PROG_NAME, command, path);
+        let prefix = format!("USAGE: {PROG_NAME} {command} {path}");
 
         print!(
             "{}",
@@ -383,7 +395,7 @@ async fn get_api_children(
 ) -> Result<Vec<ApiDirEntry>, Error> {
     let mut res = Vec::new();
     for link in get_child_links(&path, rpcenv).await? {
-        let path = format!("{}/{}", path, link);
+        let path = format!("{path}/{link}");
         let (path, _) = normalize_path_with_components(&path)?;
         let mut cap = String::new();
 
@@ -500,4 +512,114 @@ pub fn api_commands() -> CommandLineInterface {
         );
 
     cmd_def.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use proxmox_schema::{ArraySchema, ObjectSchema, StringSchema};
+
+    const PARAMETERS: ObjectSchema = ObjectSchema::new(
+        "Parameters of a made up API call.",
+        &[
+            (
+                "id",
+                false,
+                &StringSchema::new("Part of the path.").schema(),
+            ),
+            ("name", true, &StringSchema::new("A value.").schema()),
+            (
+                "tag",
+                true,
+                &ArraySchema::new("A list.", &StringSchema::new("An item.").schema()).schema(),
+            ),
+        ],
+    );
+
+    /// Parse a command line like the 'api' subcommands do and return what is left for
+    /// the called API method
+    fn cli_param(args: &[&str]) -> Value {
+        let fixed_param = HashMap::from([("method", "get".to_string())]);
+        let (mut param, remaining) = parse_arguments(
+            args,
+            &["api-path"],
+            &fixed_param,
+            API_METHOD_API_CALL.parameters,
+        )
+        .expect("parsing the command line failed");
+        assert!(remaining.is_empty());
+
+        let map = param.as_object_mut().unwrap();
+        map.remove("method");
+        map.remove("api-path");
+        param
+    }
+
+    fn merge(param: Option<Value>) -> Result<Value, Error> {
+        let uri_param = HashMap::from([("id".to_string(), "one".to_string())]);
+        merge_parameters(&uri_param, param, ParameterSchema::from(&PARAMETERS))
+    }
+
+    #[test]
+    fn test_merge_parameters() -> Result<(), Error> {
+        assert_eq!(merge(None)?, json!({ "id": "one" }));
+        assert_eq!(merge(Some(cli_param(&["/path"])))?, json!({ "id": "one" }));
+
+        let param = cli_param(&["/path", "--name", "a", "--tag", "b"]);
+        assert_eq!(
+            merge(Some(param))?,
+            json!({ "id": "one", "name": "a", "tag": ["b"] })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_parameters_given_more_than_once() -> Result<(), Error> {
+        let param = cli_param(&["/path", "--tag", "a", "--tag", "b", "--tag", "c"]);
+        assert_eq!(param, json!({ "tag": ["a", "b", "c"] }));
+        assert_eq!(
+            merge(Some(param))?,
+            json!({ "id": "one", "tag": ["a", "b", "c"] })
+        );
+
+        // only an array can take more than one value
+        let param = cli_param(&["/path", "--name", "a", "--name", "b"]);
+        let err = merge(Some(param)).expect_err("second value for a string should fail");
+        assert!(
+            err.to_string().contains("'name': duplicate parameter"),
+            "unexpected error: {err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_parameters_unexpected_input() {
+        // the command line parser produces none of these, they have to fail without panic
+        for param in [json!(null), json!("a"), json!(["a"])] {
+            let err = merge(Some(param)).expect_err("parameters that are no object should fail");
+            assert!(
+                err.to_string()
+                    .contains("expected the parameters as an object"),
+                "unexpected error: {err}"
+            );
+        }
+
+        for (name, param) in [
+            ("name", json!({ "name": 1 })),
+            ("name", json!({ "name": null })),
+            ("name", json!({ "name": { "a": "b" } })),
+            ("tag", json!({ "tag": ["a", 1] })),
+            ("tag", json!({ "tag": [["a"]] })),
+        ] {
+            let err = merge(Some(param)).expect_err("value that is no string should fail");
+            assert!(
+                err.to_string()
+                    .contains(&format!("parameter '{name}': expected a string")),
+                "unexpected error: {err}"
+            );
+        }
+    }
 }

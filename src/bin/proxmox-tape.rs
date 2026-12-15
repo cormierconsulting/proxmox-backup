@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use anyhow::{bail, format_err, Error};
-use serde_json::{json, Value};
+use anyhow::{Error, bail, format_err};
+use serde_json::{Value, json};
 
 use proxmox_human_byte::HumanByte;
 use proxmox_io::ReadExt;
-use proxmox_router::cli::*;
 use proxmox_router::RpcEnvironment;
+use proxmox_router::cli::*;
 use proxmox_schema::api;
 use proxmox_section_config::SectionConfigData;
 use proxmox_time::strftime_local;
@@ -19,9 +19,9 @@ use pbs_config::drive::complete_drive_name;
 use pbs_config::media_pool::complete_pool_name;
 
 use pbs_api_types::{
-    Authid, BackupNamespace, GroupListItem, Userid, DATASTORE_MAP_LIST_SCHEMA, DATASTORE_SCHEMA,
-    DRIVE_NAME_SCHEMA, GROUP_FILTER_LIST_SCHEMA, MEDIA_LABEL_SCHEMA, MEDIA_POOL_NAME_SCHEMA,
-    NS_MAX_DEPTH_SCHEMA, TAPE_RESTORE_NAMESPACE_SCHEMA, TAPE_RESTORE_SNAPSHOT_SCHEMA,
+    Authid, BackupNamespace, DATASTORE_MAP_LIST_SCHEMA, DATASTORE_SCHEMA, DRIVE_NAME_SCHEMA,
+    GROUP_FILTER_LIST_SCHEMA, GroupListItem, MEDIA_LABEL_SCHEMA, MEDIA_POOL_NAME_SCHEMA,
+    NS_MAX_DEPTH_SCHEMA, TAPE_RESTORE_NAMESPACE_SCHEMA, TAPE_RESTORE_SNAPSHOT_SCHEMA, Userid,
 };
 use pbs_tape::{BlockReadError, MediaContentHeader, PROXMOX_BACKUP_CONTENT_HEADER_MAGIC_1_0};
 
@@ -41,7 +41,7 @@ use proxmox_tape::*;
 async fn get_backup_groups(store: &str) -> Result<Vec<GroupListItem>, Error> {
     let client = connect_to_localhost()?;
     let api_res = client
-        .get(&format!("api2/json/admin/datastore/{}/groups", store), None)
+        .get(&format!("api2/json/admin/datastore/{store}/groups"), None)
         .await?;
 
     match api_res.get("data") {
@@ -134,7 +134,7 @@ async fn format_media(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/format-media", drive);
+    let path = format!("api2/json/tape/drive/{drive}/format-media");
     let result = client.post(&path, Some(param)).await?;
 
     view_task_result(&client, result, &output_format).await?;
@@ -166,7 +166,7 @@ async fn rewind(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/rewind", drive);
+    let path = format!("api2/json/tape/drive/{drive}/rewind");
     let result = client.post(&path, Some(param)).await?;
 
     view_task_result(&client, result, &output_format).await?;
@@ -198,7 +198,7 @@ async fn eject_media(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/eject-media", drive);
+    let path = format!("api2/json/tape/drive/{drive}/eject-media");
     let result = client.post(&path, Some(param)).await?;
 
     view_task_result(&client, result, &output_format).await?;
@@ -233,7 +233,7 @@ async fn load_media(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/load-media", drive);
+    let path = format!("api2/json/tape/drive/{drive}/load-media");
     let result = client.post(&path, Some(param)).await?;
 
     view_task_result(&client, result, &output_format).await?;
@@ -262,7 +262,7 @@ async fn export_media(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/export-media", drive);
+    let path = format!("api2/json/tape/drive/{drive}/export-media");
     client.put(&path, Some(param)).await?;
 
     Ok(())
@@ -291,7 +291,7 @@ async fn load_media_from_slot(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/load-slot", drive);
+    let path = format!("api2/json/tape/drive/{drive}/load-slot");
     client.post(&path, Some(param)).await?;
 
     Ok(())
@@ -327,7 +327,7 @@ async fn unload_media(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/unload", drive);
+    let path = format!("api2/json/tape/drive/{drive}/unload");
     let result = client.post(&path, Some(param)).await?;
 
     view_task_result(&client, result, &output_format).await?;
@@ -366,7 +366,7 @@ async fn label_media(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/label-media", drive);
+    let path = format!("api2/json/tape/drive/{drive}/label-media");
     let result = client.post(&path, Some(param)).await?;
 
     view_task_result(&client, result, &output_format).await?;
@@ -403,7 +403,7 @@ async fn read_label(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/read-label", drive);
+    let path = format!("api2/json/tape/drive/{drive}/read-label");
     let mut result = client.get(&path, Some(param)).await?;
     let mut data = result["data"].take();
 
@@ -471,7 +471,7 @@ async fn inventory(
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/inventory", drive);
+    let path = format!("api2/json/tape/drive/{drive}/inventory");
 
     if do_read {
         let mut param = json!({});
@@ -524,7 +524,7 @@ async fn barcode_label_media(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/barcode-label-media", drive);
+    let path = format!("api2/json/tape/drive/{drive}/barcode-label-media");
     let result = client.post(&path, Some(param)).await?;
 
     view_task_result(&client, result, &output_format).await?;
@@ -590,7 +590,7 @@ fn debug_scan(mut param: Value) -> Result<(), Error> {
 
         match drive.read_next_file() {
             Err(BlockReadError::EndOfFile) => {
-                println!("filemark number {}", file_number);
+                println!("filemark number {file_number}");
                 continue;
             }
             Err(BlockReadError::EndOfStream) => {
@@ -600,8 +600,9 @@ fn debug_scan(mut param: Value) -> Result<(), Error> {
             Err(BlockReadError::Error(err)) => {
                 return Err(err.into());
             }
+            Err(err) => return Err(err.into()),
             Ok(mut reader) => {
-                println!("got file number {}", file_number);
+                println!("got file number {file_number}");
 
                 let header: Result<MediaContentHeader, _> = unsafe { reader.read_le_value() };
                 match header {
@@ -613,7 +614,7 @@ fn debug_scan(mut param: Value) -> Result<(), Error> {
                             );
                         } else if let Some(name) = proxmox_tape_magic_to_text(&header.content_magic)
                         {
-                            println!("got content header: {}", name);
+                            println!("got content header: {name}");
                             println!("  uuid:  {}", header.content_uuid());
                             println!("  ctime: {}", strftime_local("%c", header.ctime)?);
                             println!("  hsize: {}", HumanByte::from(header.size as usize));
@@ -623,7 +624,7 @@ fn debug_scan(mut param: Value) -> Result<(), Error> {
                         }
                     }
                     Err(err) => {
-                        println!("unable to read content header - {}", err);
+                        println!("unable to read content header - {err}");
                     }
                 }
                 let bytes = reader.skip_data()?;
@@ -664,7 +665,7 @@ async fn cartridge_memory(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/cartridge-memory", drive);
+    let path = format!("api2/json/tape/drive/{drive}/cartridge-memory");
     let mut result = client.get(&path, Some(param)).await?;
     let mut data = result["data"].take();
 
@@ -703,7 +704,7 @@ async fn volume_statistics(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/volume-statistics", drive);
+    let path = format!("api2/json/tape/drive/{drive}/volume-statistics");
     let mut result = client.get(&path, Some(param)).await?;
     let mut data = result["data"].take();
 
@@ -740,7 +741,7 @@ async fn status(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/status", drive);
+    let path = format!("api2/json/tape/drive/{drive}/status");
     let mut result = client.get(&path, Some(param)).await?;
     let mut data = result["data"].take();
 
@@ -798,7 +799,7 @@ async fn clean_drive(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/clean", drive);
+    let path = format!("api2/json/tape/drive/{drive}/clean");
     let result = client.put(&path, Some(param)).await?;
 
     view_task_result(&client, result, &output_format).await?;
@@ -845,7 +846,7 @@ async fn clean_drive(mut param: Value) -> Result<(), Error> {
                 optional: true,
                 type: Userid,
             },
-            groups: {
+            "group-filter": {
                 schema: GROUP_FILTER_LIST_SCHEMA,
                 optional: true,
             },
@@ -988,7 +989,7 @@ async fn catalog_media(mut param: Value) -> Result<(), Error> {
 
     let client = connect_to_localhost()?;
 
-    let path = format!("api2/json/tape/drive/{}/catalog", drive);
+    let path = format!("api2/json/tape/drive/{drive}/catalog");
     let result = client.post(&path, Some(param)).await?;
 
     view_task_result(&client, result, &output_format).await?;
@@ -997,7 +998,10 @@ async fn catalog_media(mut param: Value) -> Result<(), Error> {
 }
 
 fn main() {
-    init_cli_logger("PBS_LOG", "info");
+    proxmox_log::Logger::from_env("PBS_LOG", proxmox_log::LevelFilter::INFO)
+        .stderr()
+        .init()
+        .expect("failed to initiate logger");
 
     let cmd_def = CliCommandMap::new()
         .insert(
@@ -1112,6 +1116,13 @@ fn main() {
 
     let mut rpcenv = CliEnvironment::new();
     rpcenv.set_auth_id(Some(String::from("root@pam")));
+
+    if let Err(err) = pbs_config::backup_user().and_then(|api_user| {
+        pbs_config::priv_user().map(|priv_user| proxmox_product_config::init(api_user, priv_user))
+    }) {
+        eprintln!("failed to initialize product config: {err}");
+        std::process::exit(1);
+    }
 
     proxmox_async::runtime::main(run_async_cli_command(cmd_def, rpcenv));
 }

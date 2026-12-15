@@ -1,11 +1,10 @@
 use crate::auth::LdapAuthenticator;
 use ::serde::{Deserialize, Serialize};
-use anyhow::{format_err, Error};
-use hex::FromHex;
+use anyhow::{Error, format_err};
 use serde_json::Value;
 
 use proxmox_ldap::Connection;
-use proxmox_router::{http_bail, Permission, Router, RpcEnvironment};
+use proxmox_router::{Permission, Router, RpcEnvironment, http_bail};
 use proxmox_schema::{api, param_bail};
 
 use pbs_api_types::{
@@ -81,6 +80,10 @@ pub fn create_ldap_realm(config: LdapRealmConfig, password: Option<String>) -> R
         auth_helpers::store_ldap_bind_password(&config.realm, &password, &domain_config_lock)?;
     }
 
+    if let Some(true) = config.default {
+        domains::unset_default_realm(&mut domains)?;
+    }
+
     domains.set_data(&config.realm, "ldap", &config)?;
 
     domains::save_config(&domains)?;
@@ -115,10 +118,7 @@ pub fn delete_ldap_realm(
 
     let (mut domains, expected_digest) = domains::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     if domains.sections.remove(&realm).is_none() {
         http_bail!(NOT_FOUND, "realm '{}' does not exist.", realm);
@@ -171,6 +171,8 @@ pub enum DeletableProperty {
     Port,
     /// Comment
     Comment,
+    /// Is default realm
+    Default,
     /// Verify server certificate
     Verify,
     /// Mode (ldap, ldap+starttls or ldaps),
@@ -236,10 +238,7 @@ pub fn update_ldap_realm(
 
     let (mut domains, expected_digest) = domains::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     let mut config: LdapRealmConfig = domains.lookup("ldap", &realm)?;
 
@@ -251,6 +250,9 @@ pub fn update_ldap_realm(
                 }
                 DeletableProperty::Comment => {
                     config.comment = None;
+                }
+                DeletableProperty::Default => {
+                    config.default = None;
                 }
                 DeletableProperty::Port => {
                     config.port = None;
@@ -310,6 +312,13 @@ pub fn update_ldap_realm(
         } else {
             config.comment = Some(comment);
         }
+    }
+
+    if let Some(true) = update.default {
+        domains::unset_default_realm(&mut domains)?;
+        config.default = Some(true);
+    } else {
+        config.default = None;
     }
 
     if let Some(mode) = update.mode {

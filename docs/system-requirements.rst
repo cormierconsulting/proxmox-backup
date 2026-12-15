@@ -1,10 +1,12 @@
 System Requirements
 -------------------
 
-We recommend using high quality server hardware when running Proxmox Backup in
-production. To further decrease the impact of a failed host, you can set up
-periodic, efficient, incremental :ref:`datastore synchronization <syncjobs>`
-from other Proxmox Backup Server instances.
+We recommend using high quality server hardware when running Proxmox Backup
+Server in production. To further decrease the impact of a failed host, you can
+set up periodic, efficient, incremental :ref:`datastore synchronization
+<syncjobs>` from other Proxmox Backup Server instances.
+
+.. _minimum_system_requirements:
 
 Minimum Server Requirements, for Evaluation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -38,7 +40,8 @@ Recommended Server System Requirements
 
 * Backup storage:
 
-  * Use only SSDs, for best results
+  * Prefer fast local storage that delivers high IOPS for random IO workloads;
+    use only enterprise SSDs for best results.
   * If HDDs are used: Using a metadata cache is highly recommended, for example,
     add a ZFS :ref:`special device mirror <local_zfs_special_device>`.
 

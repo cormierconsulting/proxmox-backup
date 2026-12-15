@@ -4,9 +4,9 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::SystemTime;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use endian_trait::Endian;
-use nix::fcntl::{fcntl, FcntlArg, OFlag};
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
 
 mod encryption;
 pub use encryption::{drive_get_encryption, drive_set_encryption};
@@ -37,12 +37,12 @@ use pbs_api_types::{
 
 use crate::linux_list_drives::open_lto_tape_device;
 use crate::{
-    sgutils2::{
-        alloc_page_aligned_buffer, scsi_cmd_mode_select10, scsi_cmd_mode_select6, scsi_inquiry,
-        scsi_mode_sense, scsi_request_sense, InquiryInfo, ModeBlockDescriptor, ModeParameterHeader,
-        ScsiError, SenseInfo, SgRaw,
-    },
     BlockRead, BlockReadError, BlockWrite, BlockedReader, BlockedWriter,
+    sgutils2::{
+        InquiryInfo, ModeBlockDescriptor, ModeParameterHeader, ScsiError, SenseInfo, SgRaw,
+        alloc_page_aligned_buffer, scsi_cmd_mode_select6, scsi_cmd_mode_select10, scsi_inquiry,
+        scsi_mode_sense, scsi_request_sense,
+    },
 };
 
 #[repr(C, packed)]
@@ -83,6 +83,32 @@ impl DataCompressionModePage {
 }
 
 #[repr(C, packed)]
+#[derive(Endian, Debug, Copy, Clone)]
+struct DeviceConfigurationExtensionModePage {
+    page_code: u8,     // 0x10
+    sub_page_code: u8, // 0x01
+    page_length: u16,  // 0x1C
+    flags4: u8,
+    modes: u8,
+    pews: u16,
+    flags8: u8,
+    reserved: [u8; 23],
+}
+
+impl DeviceConfigurationExtensionModePage {
+    /// Sets the Programmable Early Warning Zone to the given amount, rounded up to the next
+    /// Megabyte (10^6 bytes) up to 2^16 Megabyte (the value will be clamped)
+    pub fn set_pewz(&mut self, bytes: usize) {
+        let mbytes = if bytes == 0 {
+            0
+        } else {
+            (bytes / 1000 / 1000) + 1
+        };
+        self.pews = mbytes.clamp(0, u16::MAX as usize) as u16;
+    }
+}
+
+#[repr(C, packed)]
 #[derive(Endian)]
 struct MediumConfigurationModePage {
     page_code: u8,   // 0x1d
@@ -110,10 +136,15 @@ pub struct SgTape {
     file: File,
     locate_offset: Option<i64>,
     info: InquiryInfo,
+    // auto-detect if we can set the encryption mode
+    encryption_possible: Option<bool>,
 }
 
 impl SgTape {
     const SCSI_TAPE_DEFAULT_TIMEOUT: usize = 60 * 10; // 10 minutes
+    // Recommended values for half-height LTO-6 drives from IBM's LTO SCSI reference
+    const SCSI_TAPE_WRITE_FILEMARKS_TIMEOUT: usize = 1740; // 29 minutes
+    const SCSI_TAPE_WRITE_TIMEOUT: usize = 1920; // 32 minutes
 
     /// Create a new instance
     ///
@@ -132,6 +163,7 @@ impl SgTape {
             file,
             info,
             locate_offset: None,
+            encryption_possible: None,
         })
     }
 
@@ -225,7 +257,7 @@ impl SgTape {
     /// Tape).
     #[allow(clippy::vec_init_then_push)]
     pub fn erase_media(&mut self, fast: bool) -> Result<(), Error> {
-        let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+        let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
         let mut cmd = Vec::new();
         cmd.push(0x19);
@@ -273,7 +305,7 @@ impl SgTape {
         } else {
             self.rewind()?;
 
-            let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+            let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
             sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
             let mut cmd = Vec::new();
 
@@ -303,7 +335,7 @@ impl SgTape {
 
     /// Lock/Unlock drive door
     pub fn set_medium_removal(&mut self, allow: bool) -> Result<(), ScsiError> {
-        let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+        let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
         let mut cmd = Vec::new();
         cmd.extend([0x1E, 0, 0, 0]);
@@ -320,7 +352,7 @@ impl SgTape {
     }
 
     pub fn rewind(&mut self) -> Result<(), Error> {
-        let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+        let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
         let mut cmd = Vec::new();
         cmd.extend([0x01, 0, 0, 0, 0, 0]); // REWIND
@@ -343,7 +375,7 @@ impl SgTape {
         // Special case for position 1, because LOCATE 0 does not work
         if position == 1 {
             self.rewind()?;
-            let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+            let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
             sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
             sg_raw
                 .do_command(SPACE_ONE_FILEMARK)
@@ -351,7 +383,7 @@ impl SgTape {
             return Ok(());
         }
 
-        let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+        let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
 
         // Note: LOCATE(16) works for LTO4 or newer
@@ -489,7 +521,7 @@ impl SgTape {
     }
 
     pub fn move_to_eom(&mut self, write_missing_eof: bool) -> Result<(), Error> {
-        let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+        let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
         let mut cmd = Vec::new();
         cmd.extend([0x11, 0x03, 0, 0, 0, 0]); // SPACE(6) move to EOD
@@ -506,7 +538,7 @@ impl SgTape {
     }
 
     fn space(&mut self, count: isize, blocks: bool) -> Result<(), ScsiError> {
-        let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+        let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
         let mut cmd = Vec::new();
 
@@ -551,7 +583,7 @@ impl SgTape {
     }
 
     pub fn eject(&mut self) -> Result<(), Error> {
-        let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+        let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
         let mut cmd = Vec::new();
         cmd.extend([0x1B, 0, 0, 0, 0, 0]); // LODA/UNLOAD HOLD=0, LOAD=0
@@ -564,7 +596,7 @@ impl SgTape {
     }
 
     pub fn load(&mut self) -> Result<(), Error> {
-        let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+        let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
         let mut cmd = Vec::new();
         cmd.extend([0x1B, 0, 0, 0, 0b0000_0001, 0]); // LODA/UNLOAD HOLD=0, LOAD=1
@@ -581,11 +613,11 @@ impl SgTape {
             proxmox_lang::io_bail!("write_filemarks failed: got strange count '{count}'");
         }
 
-        let mut sg_raw = SgRaw::new(&mut self.file, 16).map_err(|err| {
+        let mut sg_raw = SgRaw::new(&mut self.file, 0).map_err(|err| {
             proxmox_lang::io_format_err!("write_filemarks failed (alloc) - {err}")
         })?;
 
-        sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
+        sg_raw.set_timeout(Self::SCSI_TAPE_WRITE_FILEMARKS_TIMEOUT);
         let mut cmd = vec![0x10];
         if immediate {
             cmd.push(1); // IMMED=1
@@ -600,8 +632,8 @@ impl SgTape {
             Err(ScsiError::Sense(SenseInfo {
                 sense_key: 0,
                 asc: 0,
-                ascq: 2,
-            })) => { /* LEOM - ignore */ }
+                ascq: 2 | 7,
+            })) => { /* LEOM or PEWZ - ignore */ }
             Err(err) => {
                 proxmox_lang::io_bail!("write filemark  failed - {err}");
             }
@@ -617,7 +649,7 @@ impl SgTape {
     }
 
     pub fn test_unit_ready(&mut self) -> Result<(), Error> {
-        let mut sg_raw = SgRaw::new(&mut self.file, 16)?;
+        let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(30); // use short timeout
         let mut cmd = Vec::new();
         cmd.extend([0x00, 0, 0, 0, 0, 0]); // TEST UNIT READY
@@ -633,7 +665,8 @@ impl SgTape {
     pub fn wait_until_ready(&mut self, timeout: Option<u64>) -> Result<(), Error> {
         let start = SystemTime::now();
         let timeout = timeout.unwrap_or(Self::SCSI_TAPE_DEFAULT_TIMEOUT as u64);
-        let max_wait = std::time::Duration::new(timeout, 0);
+        let mut max_wait = std::time::Duration::new(timeout, 0);
+        let mut increased_timeout = false;
 
         loop {
             match self.test_unit_ready() {
@@ -641,6 +674,18 @@ impl SgTape {
                 _ => {
                     std::thread::sleep(std::time::Duration::new(1, 0));
                     if start.elapsed()? > max_wait {
+                        if !increased_timeout {
+                            if let Ok(DeviceActivity::Calibrating) =
+                                read_device_activity(&mut self.file)
+                            {
+                                log::info!(
+                                    "Detected drive calibration, increasing timeout to 2 hours 5 minutes"
+                                );
+                                max_wait = std::time::Duration::new(2 * 60 * 60 + 5 * 60, 0);
+                                increased_timeout = true;
+                                continue;
+                            }
+                        }
                         bail!("wait_until_ready failed - got timeout");
                     }
                 }
@@ -664,6 +709,14 @@ impl SgTape {
     }
 
     pub fn set_encryption(&mut self, key_data: Option<([u8; 32], Uuid)>) -> Result<(), Error> {
+        if self.encryption_possible == Some(false) {
+            if key_data.is_some() {
+                bail!("Drive does not support setting encryption mode");
+            } else {
+                // skip trying to set encryption if not supported and don't wanted
+                return Ok(());
+            }
+        }
         let key = if let Some((ref key, ref uuid)) = key_data {
             // derive specialized key for each media-set
 
@@ -684,7 +737,24 @@ impl SgTape {
             None
         };
 
-        drive_set_encryption(&mut self.file, key)
+        match drive_set_encryption(&mut self.file, key) {
+            Ok(()) => self.encryption_possible = Some(true),
+            Err(err) => {
+                self.encryption_possible = Some(false);
+                if key.is_some() {
+                    bail!("could not set encryption mode on drive: {err}");
+                } else {
+                    log::info!("could not set encryption mode on drive: {err}, ignoring.");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns if encryption is possible. Returns [`None`] if it's unknown, because
+    /// no attempt was made to set the mode yet.
+    pub fn encryption_possible(&self) -> Option<bool> {
+        self.encryption_possible
     }
 
     // Note: use alloc_page_aligned_buffer to alloc data transfer buffer
@@ -699,7 +769,7 @@ impl SgTape {
 
         let mut sg_raw = SgRaw::new(&mut self.file, 0).unwrap(); // cannot fail with size 0
 
-        sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
+        sg_raw.set_timeout(Self::SCSI_TAPE_WRITE_TIMEOUT);
         let mut cmd = Vec::new();
         cmd.push(0x0A); // WRITE
         cmd.push(0x00); // VARIABLE SIZED BLOCKS
@@ -716,9 +786,9 @@ impl SgTape {
             Err(ScsiError::Sense(SenseInfo {
                 sense_key: 0,
                 asc: 0,
-                ascq: 2,
+                ascq: 2 | 7,
             })) => {
-                Ok(true) // LEOM
+                Ok(true) // LEOM or PEWZ
             }
             Err(err) => {
                 proxmox_lang::io_bail!("write failed - {err}");
@@ -773,22 +843,18 @@ impl SgTape {
         };
 
         if data.len() != transfer_len {
-            return Err(BlockReadError::Error(proxmox_lang::io_format_err!(
-                "read failed - unexpected block len ({} != {})",
-                data.len(),
-                buffer.len()
-            )));
+            return Err(BlockReadError::InvalidBlockSize(data.len(), buffer.len()));
         }
 
         Ok(transfer_len)
     }
 
-    pub fn open_writer(&mut self) -> BlockedWriter<SgTapeWriter> {
+    pub fn open_writer(&'_ mut self) -> BlockedWriter<SgTapeWriter<'_>> {
         let writer = SgTapeWriter::new(self);
         BlockedWriter::new(writer)
     }
 
-    pub fn open_reader(&mut self) -> Result<BlockedReader<SgTapeReader>, BlockReadError> {
+    pub fn open_reader(&'_ mut self) -> Result<BlockedReader<SgTapeReader<'_>>, BlockReadError> {
         let reader = SgTapeReader::new(self);
         BlockedReader::open(reader)
     }
@@ -804,34 +870,16 @@ impl SgTape {
         Ok(())
     }
 
-    /// Set important drive options
-    #[allow(clippy::vec_init_then_push)]
-    pub fn set_drive_options(
+    // tries to set the given page with either mode sense 6 or 10 depending on
+    // the given header size
+    fn drive_mode_select<T: Endian>(
         &mut self,
-        compression: Option<bool>,
-        block_length: Option<u32>,
-        buffer_mode: Option<bool>,
+        head: ModeParameterHeader,
+        block_descriptor: ModeBlockDescriptor,
+        page: T,
     ) -> Result<(), Error> {
-        // Note: Read/Modify/Write
-
-        let (mut head, mut block_descriptor, mut page) = self.read_compression_page()?;
-
         let mut sg_raw = SgRaw::new(&mut self.file, 0)?;
         sg_raw.set_timeout(Self::SCSI_TAPE_DEFAULT_TIMEOUT);
-
-        head.reset_mode_data_len(); // mode_data_len need to be zero
-
-        if let Some(compression) = compression {
-            page.set_compression(compression);
-        }
-
-        if let Some(block_length) = block_length {
-            block_descriptor.set_block_length(block_length)?;
-        }
-
-        if let Some(buffer_mode) = buffer_mode {
-            head.set_buffer_mode(buffer_mode);
-        }
 
         match head {
             ModeParameterHeader::Long(head) => {
@@ -878,6 +926,45 @@ impl SgTape {
                         format_err!("set drive options (mode select(6)) failed - {err}")
                     })?;
             }
+        };
+        Ok(())
+    }
+
+    /// Set important drive options
+    #[allow(clippy::vec_init_then_push)]
+    pub fn set_drive_options(
+        &mut self,
+        compression: Option<bool>,
+        block_length: Option<u32>,
+        buffer_mode: Option<bool>,
+    ) -> Result<(), Error> {
+        // Note: Read/Modify/Write
+        let (mut head, mut block_descriptor, mut page) = self.read_compression_page()?;
+
+        head.reset_mode_data_len(); // mode_data_len need to be zero
+
+        if let Some(compression) = compression {
+            page.set_compression(compression);
+        }
+
+        if let Some(block_length) = block_length {
+            block_descriptor.set_block_length(block_length)?;
+        }
+
+        if let Some(buffer_mode) = buffer_mode {
+            head.set_buffer_mode(buffer_mode);
+        }
+
+        self.drive_mode_select(head, block_descriptor, page)?;
+
+        // LTO-4 does not support this page, but try to write it if we can read it
+        if let Ok((mut head, block_descriptor, mut page)) =
+            self.read_device_configuration_extension_page()
+        {
+            head.reset_mode_data_len(); // mode_data_len need to be zero
+            page.set_pewz(0); // disable PEWZ
+
+            let _ = self.drive_mode_select(head, block_descriptor, page);
         }
 
         Ok(())
@@ -945,6 +1032,41 @@ impl SgTape {
         .map_err(|err| format_err!("read_compression_page failed: {err}"))
     }
 
+    fn read_device_configuration_extension_page(
+        &mut self,
+    ) -> Result<
+        (
+            ModeParameterHeader,
+            ModeBlockDescriptor,
+            DeviceConfigurationExtensionModePage,
+        ),
+        Error,
+    > {
+        let (head, block_descriptor, page): (_, _, DeviceConfigurationExtensionModePage) =
+            scsi_mode_sense(&mut self.file, false, 0x10, 0x01)?;
+
+        proxmox_lang::try_block!({
+            if (page.page_code & 0b0011_1111) != 0x10 {
+                bail!("wrong page code {}", page.page_code);
+            }
+            if page.sub_page_code != 0x01 {
+                bail!("wrong sub page code {}", page.sub_page_code);
+            }
+            let page_length = page.page_length;
+            if page_length != 0x1C {
+                bail!("wrong page length {page_length}");
+            }
+
+            let block_descriptor = match block_descriptor {
+                Some(block_descriptor) => block_descriptor,
+                None => bail!("missing block descriptor"),
+            };
+
+            Ok((head, block_descriptor, page))
+        })
+        .map_err(|err| format_err!("read_device_configuration_extension_page failed: {err}"))
+    }
+
     /// Read drive options/status
     ///
     /// We read the drive compression page, including the
@@ -977,7 +1099,7 @@ impl SgTape {
 
         let alert_flags = if !is_moving {
             self.tape_alert_flags()
-                .map(|flags| format!("{:?}", flags))
+                .map(|flags| format!("{flags:?}"))
                 .ok()
         } else {
             None
@@ -1069,7 +1191,7 @@ impl SgTape {
 
         for (id, data) in attribute_list {
             if let Err(err) = write_mam_attribute(&mut self.file, id, data) {
-                log::warn!("could not set MAM Attribute {id:x}: {err}");
+                log::info!("could not set MAM Attribute {id:x}: {err}");
             }
         }
     }
@@ -1078,7 +1200,7 @@ impl SgTape {
     fn clear_mam_attributes(&mut self) {
         for attr in [0x08_00, 0x08_01, 0x08_02, 0x08_03, 0x08_08] {
             if let Err(err) = write_mam_attribute(&mut self.file, attr, b"") {
-                log::warn!("could not clear MAM attribute {attr:x}: {err}");
+                log::info!("could not clear MAM attribute {attr:x}: {err}");
             }
         }
     }
@@ -1098,7 +1220,7 @@ impl<'a> SgTapeReader<'a> {
     }
 }
 
-impl<'a> BlockRead for SgTapeReader<'a> {
+impl BlockRead for SgTapeReader<'_> {
     fn read_block(&mut self, buffer: &mut [u8]) -> Result<usize, BlockReadError> {
         if self.end_of_file {
             return Err(BlockReadError::Error(proxmox_lang::io_format_err!(
@@ -1130,7 +1252,7 @@ impl<'a> SgTapeWriter<'a> {
     }
 }
 
-impl<'a> BlockWrite for SgTapeWriter<'a> {
+impl BlockWrite for SgTapeWriter<'_> {
     fn write_block(&mut self, buffer: &[u8]) -> Result<bool, std::io::Error> {
         self.sg_tape.write_block(buffer)
     }

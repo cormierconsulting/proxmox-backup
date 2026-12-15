@@ -6,7 +6,6 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-base64.workspace = true
 futures.workspace = true
 libc.workspace = true
 log.workspace = true
@@ -19,18 +18,20 @@ tokio-util.workspace = true
 pxar.workspace = true
 
 proxmox-async.workspace = true
+proxmox-base64.workspace = true
 proxmox-compression.workspace = true
 proxmox-lang.workspace=true
+proxmox-log.workspace=true
 proxmox-router = { workspace = true, features = [ "cli" ] }
 proxmox-schema = { workspace = true, features = [ "api-macro" ] }
 proxmox-sys = { workspace = true, features = [ "logrotate" ] }
+proxmox-systemd.workspace = true
 proxmox-time.workspace = true
 proxmox-uuid.workspace = true
 
 pbs-api-types.workspace = true
 pbs-buildcfg.workspace = true
 pbs-client.workspace = true
-pbs-config.workspace = true
 pbs-datastore.workspace = true
 pbs-key-config.workspace = true
 pbs-tools.workspace = true

@@ -1,10 +1,10 @@
 use anyhow::Error;
 use serde_json::json;
 
-use proxmox_router::{cli::*, ApiHandler, RpcEnvironment};
+use proxmox_router::{ApiHandler, RpcEnvironment, cli::*};
 use proxmox_subscription::SubscriptionStatus;
-use proxmox_sys::fs::CreateOptions;
 
+use pbs_buildcfg::configdir;
 use proxmox_backup::api2;
 
 async fn wait_for_local_worker(upid_str: &str) -> Result<(), Error> {
@@ -50,7 +50,10 @@ async fn do_update(rpcenv: &mut dyn RpcEnvironment) -> Result<(), Error> {
             Err(err) => {
                 log::error!("Error triggering apt database update - {err}");
             }
-            Ok(upid) => wait_for_local_worker(upid.as_str().unwrap()).await?,
+            Ok(upid) => {
+                wait_for_local_worker(upid.as_str().unwrap()).await?;
+                prefetch_update_changelogs().await;
+            }
         },
         _ => unreachable!(),
     };
@@ -64,16 +67,41 @@ async fn do_update(rpcenv: &mut dyn RpcEnvironment) -> Result<(), Error> {
     Ok(())
 }
 
+/// Downloads the changelogs of the pending updates, so that showing them needs no downloads.
+async fn prefetch_update_changelogs() {
+    match tokio::task::spawn_blocking(api2::node::apt::prefetch_update_changelogs).await {
+        Ok(Ok(Some(summary))) => {
+            if summary.downloaded > 0 {
+                log::info!(
+                    "prefetched {} changelogs of pending updates",
+                    summary.downloaded
+                );
+            }
+            if summary.failed > 0 {
+                log::warn!(
+                    "could not prefetch {} changelogs of pending updates - {}",
+                    summary.failed,
+                    summary.error.unwrap_or_default(),
+                );
+            }
+        }
+        Ok(Ok(None)) => (),
+        Ok(Err(err)) => log::error!("prefetching the changelogs of pending updates failed - {err}"),
+        Err(err) => log::error!("prefetching the changelogs of pending updates failed - {err}"),
+    }
+}
+
 async fn check_acme_certificates(rpcenv: &mut dyn RpcEnvironment) -> Result<(), Error> {
-    let (config, _) = proxmox_backup::config::node::config()?;
+    let (config, _) = pbs_config::node::config()?;
 
     // do we even have any acme domains configures?
     if config.acme_domains().next().is_none() {
         return Ok(());
     }
 
-    if !api2::node::certificates::cert_expires_soon()? {
-        log::info!("Certificate does not expire within the next 30 days, not renewing.");
+    let (expires_soon, lead_days) = api2::node::certificates::check_renewal_needed()?;
+    if !expires_soon {
+        log::info!("Certificate does not expire within the next {lead_days} days, not renewing.");
         return Ok(());
     }
 
@@ -88,21 +116,19 @@ async fn check_acme_certificates(rpcenv: &mut dyn RpcEnvironment) -> Result<(), 
 }
 
 async fn run(rpcenv: &mut dyn RpcEnvironment) -> Result<(), Error> {
-    let backup_user = pbs_config::backup_user()?;
-    let file_opts = CreateOptions::new()
-        .owner(backup_user.uid)
-        .group(backup_user.gid);
+    proxmox_product_config::init(pbs_config::backup_user()?, pbs_config::priv_user()?);
     proxmox_rest_server::init_worker_tasks(
         pbs_buildcfg::PROXMOX_BACKUP_LOG_DIR_M!().into(),
-        file_opts.clone(),
+        proxmox_product_config::default_create_options(),
     )?;
 
-    let mut command_sock = proxmox_rest_server::CommandSocket::new(
-        proxmox_rest_server::our_ctrl_sock(),
-        backup_user.gid,
+    let mut command_sock = proxmox_daemon::command_socket::CommandSocket::new(
+        proxmox_product_config::get_api_user().gid,
     );
     proxmox_rest_server::register_task_control_commands(&mut command_sock)?;
-    command_sock.spawn()?;
+    command_sock.spawn(proxmox_rest_server::last_worker_future())?;
+
+    proxmox_acme_api::init(configdir!("/acme"), false)?;
 
     do_update(rpcenv).await
 }
@@ -110,13 +136,12 @@ async fn run(rpcenv: &mut dyn RpcEnvironment) -> Result<(), Error> {
 fn main() {
     proxmox_backup::tools::setup_safe_path_env();
 
-    if let Err(err) = syslog::init(
-        syslog::Facility::LOG_DAEMON,
-        log::LevelFilter::Info,
-        Some("proxmox-daily-update"),
-    ) {
-        eprintln!("unable to initialize syslog - {err}");
-    }
+    // We need to use the tasklog layer here because we call a workertask.
+    proxmox_log::Logger::from_env("PBS_LOG", proxmox_log::LevelFilter::INFO)
+        .journald_on_no_workertask()
+        .tasklog_pbs()
+        .init()
+        .expect("unable to initialize logger");
 
     let mut rpcenv = CliEnvironment::new();
     rpcenv.set_auth_id(Some(String::from("root@pam")));

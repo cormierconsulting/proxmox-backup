@@ -2,19 +2,19 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{prelude::*, BufReader, BufWriter, SeekFrom};
+use std::io::{BufReader, BufWriter, SeekFrom, prelude::*};
 use std::os::unix::prelude::OsStrExt;
 use std::path::Path;
 
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use proxmox_sys::fs::lock_file;
 
-use pbs_api_types::{file_restore::FileRestoreFormat, BackupDir, BackupNamespace};
-use pbs_client::{BackupRepository, VsockClient, DEFAULT_VSOCK_PORT};
+use pbs_api_types::{BackupDir, BackupNamespace, file_restore::FileRestoreFormat};
+use pbs_client::{BackupRepository, DEFAULT_VSOCK_PORT, VsockClient};
 use pbs_datastore::catalog::ArchiveEntry;
 
 use super::block_driver::*;
@@ -88,7 +88,7 @@ fn make_name(repo: &BackupRepository, ns: &BackupNamespace, snap: &BackupDir) ->
     } else {
         format!("qemu_{repo}:{ns}/{snap}")
     };
-    proxmox_sys::systemd::escape_unit(full, false)
+    proxmox_systemd::escape_unit(full, false)
 }
 
 /// remove non-responsive VMs from given map, returns 'true' if map was modified
@@ -226,7 +226,7 @@ async fn start_vm(cid_request: i32, details: &SnapRestoreDetails) -> Result<VMSt
         .manifest
         .files()
         .iter()
-        .map(|file| file.filename.clone())
+        .map(|file| file.filename.to_string())
         .filter(|name| name.ends_with(".img.fidx"));
     let (pid, cid) =
         super::qemu_helper::start_vm((cid_request.abs() & 0xFFFF) as u16, details, files, &ticket)
@@ -247,7 +247,7 @@ impl BlockRestoreDriver for QemuBlockDriver {
                 path.insert(0, b'/');
             }
             handle_extra_guest_memory_needs(cid, &path).await;
-            let path = base64::encode(img_file.bytes().chain(path).collect::<Vec<u8>>());
+            let path = proxmox_base64::encode(img_file.bytes().chain(path).collect::<Vec<u8>>());
             let mut result = client
                 .get("api2/json/list", Some(json!({ "path": path })))
                 .await?;
@@ -270,7 +270,7 @@ impl BlockRestoreDriver for QemuBlockDriver {
                 path.insert(0, b'/');
             }
             handle_extra_guest_memory_needs(cid, &path).await;
-            let path = base64::encode(img_file.bytes().chain(path).collect::<Vec<u8>>());
+            let path = proxmox_base64::encode(img_file.bytes().chain(path).collect::<Vec<u8>>());
             let (mut tx, rx) = tokio::io::duplex(1024 * 4096);
             let mut data = json!({ "path": path, "zstd": zstd });
             if let Some(format) = format {
@@ -309,7 +309,7 @@ impl BlockRestoreDriver for QemuBlockDriver {
                 let resp = client
                     .get("api2/json/status", Some(json!({"keep-timeout": true})))
                     .await;
-                let name = proxmox_sys::systemd::unescape_unit(n)
+                let name = proxmox_systemd::unescape_unit(n)
                     .unwrap_or_else(|_| "<invalid name>".to_owned());
                 let mut extra = json!({"pid": s.pid, "cid": s.cid});
 
@@ -344,7 +344,7 @@ impl BlockRestoreDriver for QemuBlockDriver {
 
     fn stop(&self, id: String) -> Async<Result<(), Error>> {
         async move {
-            let name = proxmox_sys::systemd::escape_unit(&id, false);
+            let name = proxmox_systemd::escape_unit(&id, false);
             let mut map = VMStateMap::load()?;
             let map_mod = cleanup_map(&mut map.map).await;
             match map.map.get(&name) {
@@ -374,7 +374,7 @@ impl BlockRestoreDriver for QemuBlockDriver {
         match VMStateMap::load_read_only() {
             Ok(state) => state
                 .iter()
-                .filter_map(|(name, _)| proxmox_sys::systemd::unescape_unit(name).ok())
+                .filter_map(|(name, _)| proxmox_systemd::unescape_unit(name).ok())
                 .collect(),
             Err(_) => Vec::new(),
         }

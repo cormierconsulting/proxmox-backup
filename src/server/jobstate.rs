@@ -39,18 +39,18 @@
 //! ```
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use serde::{Deserialize, Serialize};
 
-use proxmox_sys::fs::{create_path, file_read_optional_string, replace_file, CreateOptions};
+use proxmox_sys::fs::{CreateOptions, create_path, file_read_optional_string, replace_file};
 
 use proxmox_time::CalendarEvent;
 
 use pbs_api_types::{JobScheduleStatus, UPID};
 use pbs_buildcfg::PROXMOX_BACKUP_STATE_DIR_M;
-use pbs_config::{open_backup_lockfile, BackupLockGuard};
+use pbs_config::{BackupLockGuard, open_backup_lockfile};
 
-use proxmox_rest_server::{upid_read_status, worker_is_active_local, TaskState};
+use proxmox_rest_server::{TaskState, upid_read_status, worker_is_active_local};
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -66,6 +66,9 @@ pub enum JobState {
         state: TaskState,
         updated: Option<i64>,
     },
+    /// The job's state could not be determined (e.g. because the state file was corrupted, does not
+    /// exist)
+    Unknown,
 }
 
 /// Represents a Job and holds the correct lock
@@ -77,17 +80,20 @@ pub struct Job {
     _lock: BackupLockGuard,
 }
 
+/// Fallback offset (in seconds) used for job schedules when the last run time is unknown
+pub const SCHEDULE_FALLBACK_OFFSET: i64 = 30;
+
 const JOB_STATE_BASEDIR: &str = concat!(PROXMOX_BACKUP_STATE_DIR_M!(), "/jobstates");
 
 /// Create jobstate stat dir with correct permission
 pub fn create_jobstate_dir() -> Result<(), Error> {
-    let backup_user = pbs_config::backup_user()?;
+    let backup_user = proxmox_product_config::get_api_user();
 
     let opts = CreateOptions::new()
         .owner(backup_user.uid)
         .group(backup_user.gid);
 
-    create_path(JOB_STATE_BASEDIR, Some(opts.clone()), Some(opts))
+    create_path(JOB_STATE_BASEDIR, Some(opts), Some(opts))
         .map_err(|err: Error| format_err!("unable to create job state dir - {err}"))?;
 
     Ok(())
@@ -155,6 +161,7 @@ pub fn update_job_last_run_time(jobtype: &str, jobname: &str) -> Result<(), Erro
             state,
             updated: Some(time),
         },
+        JobState::Unknown => JobState::Created { time },
     };
     job.write_state()
 }
@@ -179,6 +186,7 @@ pub fn last_run_time(jobtype: &str, jobname: &str) -> Result<i64, Error> {
                 .map_err(|err| format_err!("could not parse upid from state: {err}"))?;
             Ok(upid.starttime)
         }
+        JobState::Unknown => bail!("statefile could not be parsed or was empty"),
     }
 }
 
@@ -191,11 +199,23 @@ impl JobState {
     /// This does not update the state in the file.
     pub fn load(jobtype: &str, jobname: &str) -> Result<Self, Error> {
         if let Some(state) = file_read_optional_string(get_path(jobtype, jobname))? {
-            match serde_json::from_str(&state)? {
+            let job_state = match serde_json::from_str(&state) {
+                Ok(parsed_state) => parsed_state,
+                Err(err) => {
+                    log::error!("could not parse statefile for {jobname}: {err}");
+                    return Ok(JobState::Unknown);
+                }
+            };
+
+            match job_state {
                 JobState::Started { upid } => {
-                    let parsed: UPID = upid
-                        .parse()
-                        .map_err(|err| format_err!("error parsing upid: {err}"))?;
+                    let parsed: UPID = match upid.parse() {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            log::error!("error parsing upid for {jobname}: {err}");
+                            return Ok(JobState::Unknown);
+                        }
+                    };
 
                     if !worker_is_active_local(&parsed) {
                         let state = upid_read_status(&parsed).unwrap_or(TaskState::Unknown {
@@ -211,11 +231,26 @@ impl JobState {
                         Ok(JobState::Started { upid })
                     }
                 }
+                JobState::Finished {
+                    upid,
+                    state,
+                    updated,
+                } => {
+                    if let Err(err) = upid.parse::<UPID>() {
+                        log::error!("error parsing upid for {jobname}: {err}");
+                        return Ok(JobState::Unknown);
+                    }
+                    Ok(JobState::Finished {
+                        upid,
+                        state,
+                        updated,
+                    })
+                }
                 other => Ok(other),
             }
         } else {
             Ok(JobState::Created {
-                time: proxmox_time::epoch_i64() - 30,
+                time: proxmox_time::epoch_i64() - SCHEDULE_FALLBACK_OFFSET,
             })
         }
     }
@@ -263,6 +298,7 @@ impl Job {
             JobState::Created { .. } => bail!("cannot finish when not started"),
             JobState::Started { upid } => upid,
             JobState::Finished { upid, .. } => upid,
+            JobState::Unknown => bail!("cannot finish job with unknown status"),
         }
         .to_string();
 
@@ -287,7 +323,7 @@ impl Job {
         let serialized = serde_json::to_string(&self.state)?;
         let path = get_path(&self.jobtype, &self.jobname);
 
-        let backup_user = pbs_config::backup_user()?;
+        let backup_user = proxmox_product_config::get_api_user();
         let mode = nix::sys::stat::Mode::from_bits_truncate(0o0644);
         // set the correct owner/group/permissions while saving file
         // owner(rw) = backup, group(r)= backup
@@ -301,11 +337,22 @@ impl Job {
 }
 
 pub fn compute_schedule_status(
-    job_state: &JobState,
+    jobtype: &str,
+    jobname: &str,
     schedule: Option<&str>,
 ) -> Result<JobScheduleStatus, Error> {
+    let job_state = match JobState::load(jobtype, jobname) {
+        Ok(job_state) => job_state,
+        Err(err) => {
+            log::error!(
+                "could not open statefile for {jobname}: {err} - falling back to default job schedule status",
+            );
+            return Ok(JobScheduleStatus::default());
+        }
+    };
+
     let (upid, endtime, state, last) = match job_state {
-        JobState::Created { time } => (None, None, None, *time),
+        JobState::Created { time } => (None, None, None, time),
         JobState::Started { upid } => {
             let parsed_upid: UPID = upid.parse()?;
             (Some(upid), None, None, parsed_upid.starttime)
@@ -323,10 +370,16 @@ pub fn compute_schedule_status(
                 last,
             )
         }
+        JobState::Unknown => (
+            None,
+            None,
+            None,
+            proxmox_time::epoch_i64() - SCHEDULE_FALLBACK_OFFSET,
+        ),
     };
 
     let mut status = JobScheduleStatus {
-        last_run_upid: upid.map(String::from),
+        last_run_upid: upid,
         last_run_state: state,
         last_run_endtime: endtime,
         ..Default::default()

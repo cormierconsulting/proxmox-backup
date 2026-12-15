@@ -5,7 +5,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use nix::sys::stat::Mode;
 
 use proxmox_sys::error::SysError;
@@ -19,7 +19,7 @@ pub use proxmox_tfa::api::{
 
 use pbs_api_types::{User, Userid};
 use pbs_buildcfg::configdir;
-use pbs_config::{open_backup_lockfile, BackupLockGuard};
+use pbs_config::{BackupLockGuard, open_backup_lockfile};
 
 const CONF_FILE: &str = configdir!("/tfa.json");
 const LOCK_FILE: &str = configdir!("/tfa.json.lock");
@@ -89,7 +89,7 @@ pub struct TfaUserChallengeData {
 }
 
 fn challenge_data_path_str(userid: &str) -> PathBuf {
-    PathBuf::from(format!("{}/{}", CHALLENGE_DATA_PATH, userid))
+    PathBuf::from(format!("{CHALLENGE_DATA_PATH}/{userid}"))
 }
 
 impl TfaUserChallengeData {
@@ -199,14 +199,15 @@ impl proxmox_tfa::api::OpenUserChallengeData for UserAccess {
     fn open(&self, userid: &str) -> Result<Box<dyn UserChallengeAccess>, Error> {
         crate::server::create_run_dir()?;
         let options = CreateOptions::new().perm(Mode::from_bits_truncate(0o0600));
-        proxmox_sys::fs::create_path(CHALLENGE_DATA_PATH, Some(options.clone()), Some(options))
-            .map_err(|err| {
+        proxmox_sys::fs::create_path(CHALLENGE_DATA_PATH, Some(options), Some(options)).map_err(
+            |err| {
                 format_err!(
                     "failed to crate challenge data dir {:?}: {}",
                     CHALLENGE_DATA_PATH,
                     err
                 )
-            })?;
+            },
+        )?;
 
         let path = challenge_data_path_str(userid);
 
@@ -234,10 +235,7 @@ impl proxmox_tfa::api::OpenUserChallengeData for UserAccess {
             match serde_json::from_slice(&data) {
                 Ok(inner) => inner,
                 Err(err) => {
-                    eprintln!(
-                        "failed to parse challenge data for user {}: {}",
-                        userid, err
-                    );
+                    eprintln!("failed to parse challenge data for user {userid}: {err}");
                     Default::default()
                 }
             }

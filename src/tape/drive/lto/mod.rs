@@ -14,20 +14,19 @@
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 
-use pbs_tape::sg_tape::drive_get_encryption;
+use proxmox_sys::command::run_command;
 use proxmox_uuid::Uuid;
 
 use pbs_api_types::{
     Fingerprint, Lp17VolumeStatistics, LtoDriveAndMediaStatus, LtoTapeDrive, MamAttribute,
 };
+use pbs_buildcfg::PROXMOX_BACKUP_MULTIARCH_LIB_DIR;
 use pbs_key_config::KeyConfig;
-use pbs_tape::{
-    sg_tape::{SgTape, TapeAlertFlags},
-    BlockReadError, MediaContentHeader, TapeRead, TapeWrite,
-};
-use proxmox_sys::command::run_command;
+
+use pbs_tape::sg_tape::{SgTape, TapeAlertFlags, drive_get_encryption};
+use pbs_tape::{BlockReadError, MediaContentHeader, TapeRead, TapeWrite};
 
 use crate::tape::{
     drive::TapeDriver,
@@ -264,9 +263,15 @@ impl TapeDriver for LtoTapeHandle {
     }
 
     fn assert_encryption_mode(&mut self, encryption_wanted: bool) -> Result<(), Error> {
+        if Some(false) == self.sg_tape.encryption_possible() && !encryption_wanted {
+            // ignore assertion for unencrypted mode, because we can't set it anyway
+            return Ok(());
+        }
         let encryption_set = drive_get_encryption(self.sg_tape.file_mut())?;
         if encryption_wanted != encryption_set {
-            bail!("Set encryption mode not what was desired (set: {encryption_set}, wanted: {encryption_wanted})");
+            bail!(
+                "Set encryption mode not what was desired (set: {encryption_set}, wanted: {encryption_wanted})"
+            );
         }
         Ok(())
     }
@@ -282,7 +287,7 @@ impl TapeDriver for LtoTapeHandle {
 
 fn run_sg_tape_cmd(subcmd: &str, args: &[&str], fd: RawFd) -> Result<String, Error> {
     let mut command =
-        std::process::Command::new("/usr/lib/x86_64-linux-gnu/proxmox-backup/sg-tape-cmd");
+        std::process::Command::new(format!("{PROXMOX_BACKUP_MULTIARCH_LIB_DIR}/sg-tape-cmd"));
     command.args([subcmd]);
     command.args(["--stdin"]);
     command.args(args);

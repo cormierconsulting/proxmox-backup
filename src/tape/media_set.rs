@@ -1,4 +1,4 @@
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use serde::{Deserialize, Serialize};
 
 use proxmox_uuid::Uuid;
@@ -59,7 +59,7 @@ impl MediaSet {
         match self.media_list.last() {
             None => None,
             Some(None) => None,
-            Some(Some(ref last_uuid)) => Some(last_uuid),
+            Some(Some(last_uuid)) => Some(last_uuid),
         }
     }
 

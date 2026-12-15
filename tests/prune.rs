@@ -2,8 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Error;
 
-use pbs_api_types::PruneJobOptions;
-use pbs_datastore::manifest::MANIFEST_BLOB_NAME;
+use pbs_api_types::{MANIFEST_BLOB_NAME, PruneJobOptions};
 use pbs_datastore::prune::compute_prune_info;
 use pbs_datastore::{BackupDir, BackupInfo};
 
@@ -34,7 +33,7 @@ fn create_info(snapshot: &str, partial: bool) -> BackupInfo {
     let mut files = Vec::new();
 
     if !partial {
-        files.push(String::from(MANIFEST_BLOB_NAME));
+        files.push(MANIFEST_BLOB_NAME.to_string());
     }
 
     BackupInfo {
@@ -59,7 +58,7 @@ fn test_prune_protected() -> Result<(), Error> {
         create_info_protected("host/elsa/2019-11-15T10:59:15Z", false),
     ];
 
-    eprintln!("{:?}", orig_list);
+    eprintln!("{orig_list:?}");
 
     let mut options = PruneJobOptions::default();
     options.keep.keep_last = Some(1);
@@ -333,5 +332,28 @@ fn test_prune_simple() -> Result<(), Error> {
     ];
     assert_eq!(remove_list, expect);
 
+    Ok(())
+}
+
+#[test]
+fn test_prune_future_timestamp() -> Result<(), Error> {
+    let in_future = proxmox_time::epoch_to_rfc3339_utc(proxmox_time::epoch_i64() + 3600).unwrap();
+    let orig_list = vec![
+        create_info("host/elsa/2019-11-15T09:39:15Z", false),
+        create_info("host/elsa/2019-11-15T10:39:15Z", false),
+        create_info(&format!("host/elsa/{in_future}"), false),
+    ];
+
+    let mut options = PruneJobOptions::default();
+    options.keep.keep_last = Some(1);
+    let remove_list = get_prune_list(orig_list.clone(), false, &options);
+    let expect: Vec<PathBuf> = vec![PathBuf::from("host/elsa/2019-11-15T09:39:15Z")];
+    assert_eq!(remove_list, expect);
+
+    let mut options = PruneJobOptions::default();
+    options.keep.keep_hourly = Some(1);
+    let remove_list = get_prune_list(orig_list, false, &options);
+    let expect: Vec<PathBuf> = vec![PathBuf::from("host/elsa/2019-11-15T09:39:15Z")];
+    assert_eq!(remove_list, expect);
     Ok(())
 }

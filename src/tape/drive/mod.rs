@@ -1,45 +1,43 @@
 //! Tape drivers
 
-mod virtual_tape;
-
-mod lto;
-pub use lto::*;
-
 use std::path::PathBuf;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use nix::fcntl::OFlag;
-use nix::sys::stat::Mode;
 use serde::Deserialize;
 use serde_json::Value;
-
-use proxmox_sys::fs::{
-    atomic_open_or_create_file, file_read_optional_string, lock_file, replace_file, CreateOptions,
-};
+use tracing::info;
 
 use proxmox_io::ReadExt;
 use proxmox_section_config::SectionConfigData;
-use proxmox_sys::{task_log, WorkerTaskContext};
+use proxmox_sys::fs::{
+    CreateOptions, atomic_open_or_create_file, file_read_optional_string, lock_file, replace_file,
+};
 use proxmox_uuid::Uuid;
+use proxmox_worker_task::WorkerTaskContext;
 
 use pbs_api_types::{Fingerprint, LtoTapeDrive, VirtualTapeDrive};
 use pbs_key_config::KeyConfig;
-
-use pbs_tape::{sg_tape::TapeAlertFlags, BlockReadError, MediaContentHeader, TapeRead, TapeWrite};
+use pbs_tape::{BlockReadError, MediaContentHeader, TapeRead, TapeWrite, sg_tape::TapeAlertFlags};
 
 use crate::tape::TapeNotificationMode;
 use crate::{
     server::send_load_media_notification,
     tape::{
+        MediaId,
         changer::{MediaChange, MtxMediaChanger},
         drive::virtual_tape::open_virtual_tape_drive,
         file_formats::{
             MediaLabel, MediaSetLabel, PROXMOX_BACKUP_MEDIA_LABEL_MAGIC_1_0,
             PROXMOX_BACKUP_MEDIA_SET_LABEL_MAGIC_1_0,
         },
-        MediaId,
     },
 };
+
+mod virtual_tape;
+
+mod lto;
+pub use lto::*;
 
 /// Tape driver interface
 pub trait TapeDriver {
@@ -126,6 +124,7 @@ pub trait TapeDriver {
                 Err(BlockReadError::Error(err)) => {
                     return Err(err.into());
                 }
+                Err(err) => return Err(err.into()),
                 Ok(reader) => reader,
             };
 
@@ -160,6 +159,7 @@ pub trait TapeDriver {
             Err(BlockReadError::Error(err)) => {
                 return Err(err.into());
             }
+            Err(err) => return Err(err.into()),
             Ok(reader) => reader,
         };
 
@@ -346,10 +346,10 @@ impl std::fmt::Display for TapeRequestError {
                 write!(f, "no error")
             }
             TapeRequestError::OpenFailed(reason) => {
-                write!(f, "tape open failed - {}", reason)
+                write!(f, "tape open failed - {reason}")
             }
             TapeRequestError::WrongLabel(label) => {
-                write!(f, "wrong media label {}", label)
+                write!(f, "wrong media label {label}")
             }
             TapeRequestError::EmptyTape => {
                 write!(
@@ -358,10 +358,10 @@ impl std::fmt::Display for TapeRequestError {
                 )
             }
             TapeRequestError::ReadFailed(reason) => {
-                write!(f, "tape read failed - {}", reason)
+                write!(f, "tape read failed - {reason}")
             }
             TapeRequestError::LoadingFailed(reason) => {
-                write!(f, "could not load tape into drive - {}", reason)
+                write!(f, "could not load tape into drive - {reason}")
             }
         }
     }
@@ -381,11 +381,9 @@ pub fn request_and_load_media(
 ) -> Result<(Box<dyn TapeDriver>, MediaId), Error> {
     let check_label = |handle: &mut dyn TapeDriver, uuid: &proxmox_uuid::Uuid| {
         if let Ok((Some(media_id), _)) = handle.read_label() {
-            task_log!(
-                worker,
+            info!(
                 "found media label {} ({})",
-                media_id.label.label_text,
-                media_id.label.uuid,
+                media_id.label.label_text, media_id.label.uuid,
             );
 
             if media_id.label.uuid == *uuid {
@@ -420,35 +418,32 @@ pub fn request_and_load_media(
 
                     let changer = &drive_config.changer;
 
-                    let update_and_log_request_error =
-                        |old: &mut TapeRequestError, new: TapeRequestError| -> Result<(), Error> {
-                            if new != *old {
-                                task_log!(worker, "{}", new);
-                                let (device_type, device) = if let Some(changer) = changer {
-                                    ("changer", changer.as_str())
-                                } else {
-                                    ("drive", drive)
-                                };
+                    let update_and_log_request_error = |old: &mut TapeRequestError,
+                                                        new: TapeRequestError|
+                     -> Result<(), Error> {
+                        if new != *old {
+                            info!("{new}");
+                            let (device_type, device) = if let Some(changer) = changer {
+                                ("changer", changer.as_str())
+                            } else {
+                                ("drive", drive)
+                            };
 
-                                task_log!(
-                                    worker,
-                                    "Please insert media '{}' into {} '{}'",
-                                    label_text,
-                                    device_type,
-                                    device
-                                );
-                                send_load_media_notification(
-                                    notification_mode,
-                                    changer.is_some(),
-                                    device,
-                                    &label_text,
-                                    Some(new.to_string()),
-                                )?;
+                            info!(
+                                "Please insert media '{label_text}' into {device_type} '{device}'"
+                            );
+                            send_load_media_notification(
+                                notification_mode,
+                                changer.is_some(),
+                                device,
+                                &label_text,
+                                Some(new.to_string()),
+                            )?;
 
-                                *old = new;
-                            }
-                            Ok(())
-                        };
+                            *old = new;
+                        }
+                        Ok(())
+                    };
 
                     loop {
                         worker.check_abort()?;
@@ -460,19 +455,9 @@ pub fn request_and_load_media(
                                 std::thread::sleep(std::time::Duration::from_millis(100));
                             }
                         } else if drive_config.changer.is_none() {
-                            task_log!(
-                                worker,
-                                "Checking for media '{}' in drive '{}'",
-                                label_text,
-                                drive
-                            );
+                            info!("Checking for media '{label_text}' in drive '{drive}'");
                         } else {
-                            task_log!(
-                                worker,
-                                "trying to load media '{}' into drive '{}'",
-                                label_text,
-                                drive
-                            );
+                            info!("trying to load media '{label_text}' into drive '{drive}'");
                         }
 
                         if drive_config.changer.is_some() {
@@ -499,8 +484,7 @@ pub fn request_and_load_media(
 
                         let request_error = match handle.read_label() {
                             Ok((Some(media_id), _)) if media_id.label.uuid == label.uuid => {
-                                task_log!(
-                                    worker,
+                                info!(
                                     "found media label {} ({})",
                                     media_id.label.label_text,
                                     media_id.label.uuid.to_string(),
@@ -567,7 +551,7 @@ pub fn set_tape_device_state(drive: &str, state: &str) -> Result<(), Error> {
     let mut path = PathBuf::from(crate::tape::DRIVE_STATE_DIR);
     path.push(drive);
 
-    let backup_user = pbs_config::backup_user()?;
+    let backup_user = proxmox_product_config::get_api_user();
     let mode = nix::sys::stat::Mode::from_bits_truncate(0o0644);
     let options = CreateOptions::new()
         .perm(mode)
@@ -616,22 +600,16 @@ pub struct DeviceLockGuard {
 // Uses systemd escape_unit to compute a file name from `device_path`, the try
 // to lock `/var/lock/<name>`.
 fn open_device_lock(device_path: &str) -> Result<std::fs::File, Error> {
-    let lock_name = proxmox_sys::systemd::escape_unit(device_path, true);
+    let lock_name = proxmox_systemd::escape_unit(device_path, true);
 
     let mut path = std::path::PathBuf::from(crate::tape::DRIVE_LOCK_DIR);
     path.push(lock_name);
-
-    let user = pbs_config::backup_user()?;
-    let options = CreateOptions::new()
-        .perm(Mode::from_bits_truncate(0o660))
-        .owner(user.uid)
-        .group(user.gid);
 
     atomic_open_or_create_file(
         path,
         OFlag::O_RDWR | OFlag::O_CLOEXEC | OFlag::O_APPEND,
         &[],
-        options,
+        proxmox_product_config::lockfile_create_options(),
         false,
     )
 }

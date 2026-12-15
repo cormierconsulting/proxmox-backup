@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::os::unix::io::AsRawFd;
+use std::sync::LazyLock;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use endian_trait::Endian;
 
 use proxmox_io::ReadExt;
 
 use pbs_api_types::MamAttribute;
 
-use crate::sgutils2::{alloc_page_aligned_buffer, SgRaw};
+use crate::sgutils2::{SgRaw, alloc_page_aligned_buffer};
 
 use super::TapeAlertFlags;
 
@@ -114,18 +115,15 @@ static MAM_ATTRIBUTES: &[MamType] = &[
     MamType::bin(0x10_01, 24, "Alternate Unique Cartridge Identify (Alt-UCI)"),
 ];
 
-lazy_static::lazy_static! {
+static MAM_ATTRIBUTE_NAMES: LazyLock<HashMap<u16, &'static MamType>> = LazyLock::new(|| {
+    let mut map = HashMap::new();
 
-    static ref MAM_ATTRIBUTE_NAMES: HashMap<u16, &'static MamType> = {
-        let mut map = HashMap::new();
+    for entry in MAM_ATTRIBUTES {
+        map.insert(entry.id, entry);
+    }
 
-        for entry in MAM_ATTRIBUTES {
-            map.insert(entry.id, entry);
-        }
-
-        map
-    };
-}
+    map
+});
 
 fn read_tape_mam<F: AsRawFd>(file: &mut F) -> Result<Vec<u8>, Error> {
     let alloc_len: u32 = 32 * 1024;
@@ -262,7 +260,7 @@ fn decode_mam_attributes(data: &[u8]) -> Result<Vec<MamAttribute>, Error> {
                             // Tape Alert Flags
                             let value = u64::from_be_bytes(data[0..8].try_into()?);
                             let flags = TapeAlertFlags::from_bits_truncate(value);
-                            format!("{:?}", flags)
+                            format!("{flags:?}")
                         } else {
                             format!("{}", u64::from_be_bytes(data[0..8].try_into()?))
                         }

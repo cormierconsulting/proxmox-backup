@@ -1,16 +1,17 @@
-use anyhow::{bail, format_err, Error};
-use serde_json::{json, Value};
+use std::process::Command;
+
+use anyhow::{Error, bail, format_err};
+use proxmox_sys::command::run_command;
+use serde_json::{Value, json};
 
 use proxmox_router::{Permission, Router};
 use proxmox_schema::api;
-use proxmox_sys::fs::{file_read_firstline, replace_file, CreateOptions};
 
 use pbs_api_types::{NODE_SCHEMA, PRIV_SYS_MODIFY, TIME_ZONE_SCHEMA};
 
-fn read_etc_localtime() -> Result<String, Error> {
-    // use /etc/timezone
-    if let Ok(line) = file_read_firstline("/etc/timezone") {
-        return Ok(line.trim().to_owned());
+fn get_timezone() -> Result<String, Error> {
+    if let Ok(timezone) = timedatectl_get_timezone() {
+        return Ok(timezone);
     }
 
     // otherwise guess from the /etc/localtime symlink
@@ -22,6 +23,24 @@ fn read_etc_localtime() -> Result<String, Error> {
         Some(pos) => Ok(link[(pos + 10)..].to_string()),
         None => Ok(link.to_string()),
     }
+}
+
+fn timedatectl_get_timezone() -> Result<String, Error> {
+    let mut command = Command::new("timedatectl");
+    command.args(["show", "--property=Timezone", "--value"]);
+
+    let timezone = run_command(command, None)?;
+
+    Ok(timezone)
+}
+
+fn timedatectl_set_timezone(timezone: &str) -> Result<(), Error> {
+    let mut command = Command::new("timedatectl");
+    command.args(["set-timezone", timezone]);
+
+    run_command(command, None)?;
+
+    Ok(())
 }
 
 #[api(
@@ -63,7 +82,7 @@ fn get_time(_param: Value) -> Result<Value, Error> {
     let localtime = time + offset;
 
     Ok(json!({
-        "timezone": read_etc_localtime()?,
+        "timezone": get_timezone()?,
         "time": time,
         "localtime": localtime,
     }))
@@ -88,18 +107,15 @@ fn get_time(_param: Value) -> Result<Value, Error> {
 )]
 /// Set time zone
 fn set_timezone(timezone: String, _param: Value) -> Result<Value, Error> {
-    let path = std::path::PathBuf::from(format!("/usr/share/zoneinfo/{}", timezone));
+    if timedatectl_set_timezone(&timezone).is_ok() {
+        return Ok(Value::Null);
+    }
+
+    let path = std::path::PathBuf::from(format!("/usr/share/zoneinfo/{timezone}"));
 
     if !path.exists() {
         bail!("No such timezone.");
     }
-
-    replace_file(
-        "/etc/timezone",
-        timezone.as_bytes(),
-        CreateOptions::new(),
-        true,
-    )?;
 
     let _ = std::fs::remove_file("/etc/localtime");
 

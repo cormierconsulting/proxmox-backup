@@ -13,12 +13,12 @@ fn handle_expired() -> ! {
     use nix::sys::reboot;
     println!("watchdog expired, shutting down");
     let err = reboot::reboot(reboot::RebootMode::RB_POWER_OFF).unwrap_err();
-    println!("'reboot' syscall failed: {}", err);
+    println!("'reboot' syscall failed: {err}");
     std::process::exit(1);
 }
 
 async fn watchdog_loop() {
-    use tokio::time::{sleep, Duration};
+    use tokio::time::{Duration, sleep};
     loop {
         let remaining = watchdog_remaining();
         if remaining <= 0 {

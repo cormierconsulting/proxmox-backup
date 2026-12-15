@@ -4,18 +4,18 @@ use std::io::{BufReader, Read, Seek, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use endian_trait::Endian;
 
 use proxmox_sys::fs::read_subdir;
 
 use proxmox_io::{ReadExt, WriteExt};
-use proxmox_sys::fs::{create_path, fchown, CreateOptions};
+use proxmox_sys::fs::{create_path, fchown};
 use proxmox_uuid::Uuid;
 
-use pbs_api_types::{parse_ns_and_snapshot, print_ns_and_snapshot, BackupDir, BackupNamespace};
+use pbs_api_types::{BackupDir, BackupNamespace, parse_ns_and_snapshot, print_ns_and_snapshot};
 
-use crate::tape::{file_formats::MediaSetLabel, MediaId};
+use crate::tape::{MediaId, file_formats::MediaSetLabel};
 
 #[derive(Default)]
 pub struct DatastoreContent {
@@ -168,13 +168,7 @@ impl MediaCatalog {
     }
 
     fn create_basedir<P: AsRef<Path>>(base_path: P) -> Result<(), Error> {
-        let backup_user = pbs_config::backup_user()?;
-        let mode = nix::sys::stat::Mode::from_bits_truncate(0o0640);
-        let opts = CreateOptions::new()
-            .perm(mode)
-            .owner(backup_user.uid)
-            .group(backup_user.gid);
-
+        let opts = proxmox_product_config::default_create_options();
         create_path(base_path, None, Some(opts))
             .map_err(|err: Error| format_err!("unable to create media catalog dir - {}", err))?;
         Ok(())
@@ -200,7 +194,7 @@ impl MediaCatalog {
                 .create(create)
                 .open(&path)?;
 
-            let backup_user = pbs_config::backup_user()?;
+            let backup_user = proxmox_product_config::get_api_user();
             fchown(
                 file.as_raw_fd(),
                 Some(backup_user.uid),
@@ -261,7 +255,7 @@ impl MediaCatalog {
             return Ok(file);
         }
 
-        let backup_user = pbs_config::backup_user()?;
+        let backup_user = proxmox_product_config::get_api_user();
         fchown(
             file.as_raw_fd(),
             Some(backup_user.uid),
@@ -505,7 +499,7 @@ impl MediaCatalog {
         };
 
         if self.log_to_stdout {
-            println!("L|{}|{}", file_number, uuid);
+            println!("L|{file_number}|{uuid}");
         }
 
         self.pending.push(b'L');
@@ -605,7 +599,7 @@ impl MediaCatalog {
         };
 
         if self.log_to_stdout {
-            println!("A|{}|{}|{}", file_number, uuid, store);
+            println!("A|{file_number}|{uuid}|{store}");
         }
 
         self.pending.push(b'A');
@@ -652,7 +646,7 @@ impl MediaCatalog {
                 };
 
                 if self.log_to_stdout {
-                    println!("E|{}|{}\n", file_number, uuid);
+                    println!("E|{file_number}|{uuid}\n");
                 }
 
                 self.pending.push(b'E');
@@ -717,7 +711,7 @@ impl MediaCatalog {
         };
 
         if self.log_to_stdout {
-            println!("S|{}|{}|{}:{}", file_number, uuid, store, path,);
+            println!("S|{file_number}|{uuid}|{store}:{path}",);
         }
 
         self.pending.push(b'S');
@@ -946,7 +940,7 @@ impl MediaSetCatalog {
 
     /// Add a catalog
     pub fn append_catalog(&mut self, catalog: MediaCatalog) -> Result<(), Error> {
-        if self.catalog_list.get(&catalog.uuid).is_some() {
+        if self.catalog_list.contains_key(&catalog.uuid) {
             bail!("MediaSetCatalog already contains media '{}'", catalog.uuid);
         }
 

@@ -26,11 +26,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use proxmox_sys::fs::{file_get_json, replace_file, CreateOptions};
+use proxmox_sys::fs::{CreateOptions, file_get_json, replace_file};
 use proxmox_uuid::Uuid;
 
 use pbs_api_types::{Fingerprint, MediaLocation, MediaSetPolicy, MediaStatus, RetentionPolicy};
@@ -49,9 +49,9 @@ fn open_backup_lockfile<P: AsRef<std::path::Path>>(
 }
 
 use crate::tape::{
+    MediaCatalog, MediaSet, TAPE_STATUS_DIR,
     changer::OnlineStatusMap,
     file_formats::{MediaLabel, MediaSetLabel},
-    MediaCatalog, MediaSet, TAPE_STATUS_DIR,
 };
 
 /// Unique Media Identifier
@@ -177,11 +177,7 @@ impl Inventory {
             // We cannot use chown inside test environment (no permissions)
             CreateOptions::new().perm(mode)
         } else {
-            let backup_user = pbs_config::backup_user()?;
-            CreateOptions::new()
-                .perm(mode)
-                .owner(backup_user.uid)
-                .group(backup_user.gid)
+            proxmox_product_config::default_create_options()
         };
 
         replace_file(&self.inventory_path, raw.as_bytes(), options, true)?;
@@ -345,7 +341,9 @@ impl Inventory {
                     if let Some((pool, _)) = self.lookup_media_pool(&entry.id.label.uuid) {
                         if let Some(last_pool) = last_pool {
                             if last_pool != pool {
-                                bail!("detected media set with inconsistent pool assignment - internal error");
+                                bail!(
+                                    "detected media set with inconsistent pool assignment - internal error"
+                                );
                             }
                         } else {
                             last_pool = Some(pool);
@@ -534,12 +532,10 @@ impl Inventory {
                     return i64::MAX;
                 }
                 MediaSetPolicy::AlwaysCreate => set_start_time,
-                MediaSetPolicy::CreateAt(ref event) => {
-                    match event.compute_next_event(set_start_time) {
-                        Ok(Some(next)) => next,
-                        Ok(None) | Err(_) => return i64::MAX,
-                    }
-                }
+                MediaSetPolicy::CreateAt(event) => match event.compute_next_event(set_start_time) {
+                    Ok(Some(next)) => next,
+                    Ok(None) | Err(_) => return i64::MAX,
+                },
             },
         };
 
@@ -547,7 +543,7 @@ impl Inventory {
             RetentionPolicy::KeepForever => i64::MAX,
             RetentionPolicy::OverwriteAlways => max_use_time,
             RetentionPolicy::ProtectFor(time_span) => {
-                let seconds = f64::from(time_span.clone()) as i64;
+                let seconds = f64::from(*time_span) as i64;
                 max_use_time + seconds
             }
         }
@@ -785,7 +781,7 @@ impl Inventory {
 /// Lock a media pool
 pub fn lock_media_pool<P: AsRef<Path>>(base_path: P, name: &str) -> Result<BackupLockGuard, Error> {
     let mut path = base_path.as_ref().to_owned();
-    path.push(format!(".pool-{}", name));
+    path.push(format!(".pool-{name}"));
     path.set_extension("lck");
 
     open_backup_lockfile(&path, None, true)
@@ -806,7 +802,7 @@ pub fn lock_media_set<P: AsRef<Path>>(
     timeout: Option<Duration>,
 ) -> Result<BackupLockGuard, Error> {
     let mut path = base_path.as_ref().to_owned();
-    path.push(format!(".media-set-{}", media_set_uuid));
+    path.push(format!(".media-set-{media_set_uuid}"));
     path.set_extension("lck");
 
     open_backup_lockfile(&path, timeout, true)
@@ -881,7 +877,7 @@ pub fn complete_media_set_snapshots(_arg: &str, param: &HashMap<String, String>)
 
         for (store, content) in catalog.content() {
             for snapshot in content.snapshot_index.keys() {
-                res.push(format!("{}:{}", store, snapshot));
+                res.push(format!("{store}:{snapshot}"));
             }
         }
     }

@@ -1,18 +1,18 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use ::serde::{Deserialize, Serialize};
 use anyhow::Error;
 use const_format::concatcp;
-use lazy_static::lazy_static;
+use hex::FromHex;
 use openssl::sha;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use pbs_api_types::IPRE_STR;
 
 use proxmox_router::{ApiMethod, Permission, Router, RpcEnvironment};
 use proxmox_schema::api;
-use proxmox_sys::fs::{file_get_contents, replace_file, CreateOptions};
+use proxmox_sys::fs::{CreateOptions, file_get_contents, replace_file};
 
 use pbs_api_types::{
     FIRST_DNS_SERVER_SCHEMA, NODE_SCHEMA, PRIV_SYS_AUDIT, PRIV_SYS_MODIFY,
@@ -46,11 +46,10 @@ pub fn read_etc_resolv_conf() -> Result<Value, Error> {
 
     let data = String::from_utf8(raw)?;
 
-    lazy_static! {
-        static ref DOMAIN_REGEX: Regex = Regex::new(r"^\s*(?:search|domain)\s+(\S+)\s*").unwrap();
-        static ref SERVER_REGEX: Regex =
-            Regex::new(concatcp!(r"^\s*nameserver\s+(", IPRE_STR, r")\s*")).unwrap();
-    }
+    static DOMAIN_REGEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*(?:search|domain)\s+(\S+)\s*").unwrap());
+    static SERVER_REGEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(concatcp!(r"^\s*nameserver\s+(", IPRE_STR, r")\s*")).unwrap());
 
     let mut options = String::new();
 
@@ -63,7 +62,7 @@ pub fn read_etc_resolv_conf() -> Result<Value, Error> {
                 continue;
             };
             let nameserver = &caps[1];
-            let id = format!("dns{}", nscount);
+            let id = format!("dns{nscount}");
             result[id] = Value::from(nameserver);
         } else {
             if !options.is_empty() {
@@ -131,18 +130,14 @@ pub fn update_dns(
     delete: Option<Vec<DeletableProperty>>,
     digest: Option<String>,
 ) -> Result<Value, Error> {
-    lazy_static! {
-        static ref MUTEX: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
-    }
+    static MUTEX: LazyLock<Arc<Mutex<()>>> = LazyLock::new(|| Arc::new(Mutex::new(())));
 
     let _guard = MUTEX.lock();
 
     let mut config = read_etc_resolv_conf()?;
-    let old_digest = config["digest"].as_str().unwrap();
+    let old_digest = <[u8; 32]>::from_hex(config["digest"].as_str().unwrap())?;
 
-    if let Some(digest) = digest {
-        crate::tools::assert_if_modified(old_digest, &digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &old_digest)?;
 
     if let Some(delete) = delete {
         for delete_prop in delete {
@@ -178,11 +173,11 @@ pub fn update_dns(
 
     use std::fmt::Write as _;
     if let Some(search) = config["search"].as_str() {
-        let _ = writeln!(data, "search {}", search);
+        let _ = writeln!(data, "search {search}");
     }
     for opt in &["dns1", "dns2", "dns3"] {
         if let Some(server) = config[opt].as_str() {
-            let _ = writeln!(data, "nameserver {}", server);
+            let _ = writeln!(data, "nameserver {server}");
         }
     }
     if let Some(options) = config["options"].as_str() {

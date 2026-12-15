@@ -1,15 +1,15 @@
-///! Daemon binary to run inside a micro-VM for secure single file restore of disk images
+//! Daemon binary to run inside a micro-VM for secure single file restore of disk images
 use std::fs::File;
 use std::io::prelude::*;
-use std::os::unix::{
-    io::{FromRawFd, RawFd},
-    net,
-};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use anyhow::{bail, format_err, Error};
-use lazy_static::lazy_static;
+use anyhow::{Error, bail, format_err};
+use futures::StreamExt;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use log::{error, info};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -29,12 +29,9 @@ pub const MAX_PENDING: usize = 32;
 /// Will be present in base initramfs
 pub const VM_DETECT_FILE: &str = "/restore-vm-marker";
 
-lazy_static! {
-    /// The current disks state. Use for accessing data on the attached snapshots.
-    pub static ref DISK_STATE: Arc<Mutex<DiskState>> = {
-        Arc::new(Mutex::new(DiskState::scan().unwrap()))
-    };
-}
+/// The current disks state. Use for accessing data on the attached snapshots.
+pub static DISK_STATE: LazyLock<Arc<Mutex<DiskState>>> =
+    LazyLock::new(|| Arc::new(Mutex::new(DiskState::scan().unwrap())));
 
 fn init_disk_state() {
     info!("scanning all disks...");
@@ -118,14 +115,23 @@ async fn run() -> Result<(), Error> {
 
     let vsock_fd = get_vsock_fd()?;
     let connections = accept_vsock_connections(vsock_fd);
-    let receiver_stream = ReceiverStream::new(connections);
-    let acceptor = hyper::server::accept::from_stream(receiver_stream);
+    let mut receiver_stream = ReceiverStream::new(connections);
 
     let hyper_future = async move {
-        hyper::Server::builder(acceptor)
-            .serve(rest_server)
-            .await
-            .map_err(|err| format_err!("hyper finished with error: {}", err))
+        while let Some(conn) = receiver_stream.next().await {
+            let conn = conn?;
+
+            let api_service = TowerToHyperService::new(rest_server.api_service(&conn)?);
+
+            let conn = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(conn), api_service);
+
+            tokio::spawn(async move {
+                conn.await
+                    .map_err(|err| format_err!("hyper finished with error: {}", err))
+            });
+        }
+        Ok(())
     };
 
     tokio::try_join!(init_future, hyper_future)?;
@@ -134,7 +140,7 @@ async fn run() -> Result<(), Error> {
 }
 
 fn accept_vsock_connections(
-    vsock_fd: RawFd,
+    vsock_fd: OwnedFd,
 ) -> mpsc::Receiver<Result<tokio::net::UnixStream, Error>> {
     use nix::sys::socket::*;
     let (sender, receiver) = mpsc::channel(MAX_PENDING);
@@ -143,7 +149,7 @@ fn accept_vsock_connections(
         loop {
             let stream: Result<tokio::net::UnixStream, Error> = tokio::task::block_in_place(|| {
                 // we need to accept manually, as UnixListener aborts if socket type != AF_UNIX ...
-                let client_fd = accept(vsock_fd)?;
+                let client_fd = accept(vsock_fd.as_raw_fd())?;
                 let stream = unsafe { net::UnixStream::from_raw_fd(client_fd) };
                 stream.set_nonblocking(true)?;
                 tokio::net::UnixStream::from_std(stream).map_err(|err| err.into())
@@ -165,7 +171,7 @@ fn accept_vsock_connections(
     receiver
 }
 
-fn get_vsock_fd() -> Result<RawFd, Error> {
+fn get_vsock_fd() -> Result<OwnedFd, Error> {
     use nix::sys::socket::*;
     let sock_fd = socket(
         AddressFamily::Vsock,
@@ -174,7 +180,11 @@ fn get_vsock_fd() -> Result<RawFd, Error> {
         None,
     )?;
     let sock_addr = VsockAddr::new(libc::VMADDR_CID_ANY, DEFAULT_VSOCK_PORT as u32);
-    bind(sock_fd, &sock_addr)?;
-    listen(sock_fd, MAX_PENDING)?;
+    bind(sock_fd.as_raw_fd(), &sock_addr)?;
+    listen(
+        &sock_fd,
+        nix::sys::socket::Backlog::new(MAX_PENDING as i32)
+            .expect("MAX_PENDING is invalid as a listening backlog"),
+    )?;
     Ok(sock_fd)
 }

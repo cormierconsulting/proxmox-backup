@@ -1,33 +1,37 @@
 //! Backup protocol (HTTP2 upgrade)
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Context, Error, bail, format_err};
 use futures::*;
 use hex::FromHex;
-use hyper::header::{HeaderValue, CONNECTION, UPGRADE};
+use hyper::header::{CONNECTION, HeaderValue, UPGRADE};
 use hyper::http::request::Parts;
-use hyper::{Body, Request, Response, StatusCode};
+use hyper::{Request, Response, StatusCode, body::Incoming};
+use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use tracing::warn;
 
-use proxmox_router::{http_err, list_subdirs_api_method};
+use proxmox_http::Body;
+use proxmox_rest_server::{H2Service, WorkerTask};
 use proxmox_router::{
     ApiHandler, ApiMethod, ApiResponseFuture, Permission, Router, RpcEnvironment, SubdirMap,
 };
+use proxmox_router::{http_err, list_subdirs_api_method};
 use proxmox_schema::*;
 use proxmox_sortable_macro::sortable;
 
 use pbs_api_types::{
-    Authid, BackupNamespace, BackupType, Operation, SnapshotVerifyState, VerifyState,
-    BACKUP_ARCHIVE_NAME_SCHEMA, BACKUP_ID_SCHEMA, BACKUP_NAMESPACE_SCHEMA, BACKUP_TIME_SCHEMA,
-    BACKUP_TYPE_SCHEMA, CHUNK_DIGEST_SCHEMA, DATASTORE_SCHEMA, PRIV_DATASTORE_BACKUP,
+    ArchiveType, Authid, BACKUP_ARCHIVE_NAME_SCHEMA, BACKUP_ID_SCHEMA, BACKUP_NAMESPACE_SCHEMA,
+    BACKUP_TIME_SCHEMA, BACKUP_TYPE_SCHEMA, BackupArchiveName, BackupNamespace, BackupType,
+    CHUNK_DIGEST_SCHEMA, DATASTORE_SCHEMA, Operation, PRIV_DATASTORE_BACKUP, VerifyState,
 };
 use pbs_config::CachedUserInfo;
+use pbs_datastore::fixed_index::FIXED_CHUNK_SIZE;
 use pbs_datastore::index::IndexFile;
-use pbs_datastore::manifest::{archive_type, ArchiveType};
 use pbs_datastore::{DataStore, PROXMOX_BACKUP_PROTOCOL_ID_V1};
 use pbs_tools::json::{required_array_param, required_integer_param, required_string_param};
-use proxmox_rest_server::{H2Service, WorkerTask};
-use proxmox_sys::fs::lock_dir_noblock_shared;
+
+use crate::api2::ExecInheritLogContext;
 
 mod environment;
 use environment::*;
@@ -50,6 +54,7 @@ pub const API_METHOD_UPGRADE_BACKUP: ApiMethod = ApiMethod::new(
             ("backup-time", false, &BACKUP_TIME_SCHEMA),
             ("debug", true, &BooleanSchema::new("Enable verbose debug logging.").schema()),
             ("benchmark", true, &BooleanSchema::new("Job is a benchmark (do not keep data).").schema()),
+            ("no-cache", true, &BooleanSchema::new("Disable local datastore cache for network storages").schema()),
         ]),
     )
 ).access(
@@ -68,7 +73,7 @@ pub(crate) fn optional_ns_param(param: &Value) -> Result<BackupNamespace, Error>
 
 fn upgrade_to_backup_protocol(
     parts: Parts,
-    req_body: Body,
+    req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
@@ -76,6 +81,7 @@ fn upgrade_to_backup_protocol(
     async move {
         let debug = param["debug"].as_bool().unwrap_or(false);
         let benchmark = param["benchmark"].as_bool().unwrap_or(false);
+        let no_cache = param["no-cache"].as_bool().unwrap_or(false);
 
         let auth_id: Authid = rpcenv.get_auth_id().unwrap().parse()?;
 
@@ -94,7 +100,8 @@ fn upgrade_to_backup_protocol(
             )
             .map_err(|err| http_err!(FORBIDDEN, "{err}"))?;
 
-        let datastore = DataStore::lookup_datastore(&store, Some(Operation::Write))?;
+        let lookup = crate::tools::lookup_with(&store, Operation::Write);
+        let datastore = DataStore::lookup_datastore(lookup)?;
 
         let protocols = parts
             .headers
@@ -106,7 +113,7 @@ fn upgrade_to_backup_protocol(
             bail!("invalid protocol name");
         }
 
-        if parts.version >= http::version::Version::HTTP_2 {
+        if parts.version >= hyper::http::version::Version::HTTP_2 {
             bail!(
                 "unexpected http version '{:?}' (expected version < 2)",
                 parts.version
@@ -139,7 +146,7 @@ fn upgrade_to_backup_protocol(
         };
 
         // lock backup group to only allow one backup per group at a time
-        let (owner, _group_guard) = datastore.create_locked_backup_group(
+        let (owner, group_guard) = datastore.create_locked_backup_group(
             backup_group.backup_ns(),
             backup_group.as_ref(),
             &auth_id,
@@ -157,14 +164,17 @@ fn upgrade_to_backup_protocol(
             let info = backup_group.last_backup(true).unwrap_or(None);
             if let Some(info) = info {
                 let (manifest, _) = info.backup_dir.load_manifest()?;
-                let verify = manifest.unprotected["verify_state"].clone();
-                match serde_json::from_value::<SnapshotVerifyState>(verify) {
-                    Ok(verify) => match verify.state {
+                match manifest.verify_state() {
+                    Ok(Some(verify)) => match verify.state {
                         VerifyState::Ok => Some(info),
                         VerifyState::Failed => None,
                     },
-                    Err(_) => {
+                    Ok(None) => {
                         // no verify state found, treat as valid
+                        Some(info)
+                    }
+                    Err(err) => {
+                        warn!("error parsing the snapshot manifest: {err:#}");
                         Some(info)
                     }
                 }
@@ -175,18 +185,17 @@ fn upgrade_to_backup_protocol(
 
         let backup_dir = backup_group.backup_dir(backup_dir_arg.time)?;
 
-        let _last_guard = if let Some(last) = &last_backup {
+        let last_guard = if let Some(last) = &last_backup {
             if backup_dir.backup_time() <= last.backup_dir.backup_time() {
                 bail!("backup timestamp is older than last backup.");
             }
 
             // lock last snapshot to prevent forgetting/pruning it during backup
-            let full_path = last.backup_dir.full_path();
-            Some(lock_dir_noblock_shared(
-                &full_path,
-                "snapshot",
-                "base snapshot is already locked by another operation",
-            )?)
+            let guard = last
+                .backup_dir
+                .lock_shared()
+                .with_context(|| format!("while locking last snapshot during backup '{last:?}'"))?;
+            Some(guard)
         } else {
             None
         };
@@ -202,14 +211,24 @@ fn upgrade_to_backup_protocol(
             Some(worker_id),
             auth_id.to_string(),
             true,
-            move |worker| {
+            move |worker| async move {
+                // Keep flock for the backup runtime by storing guards in backup env shared state.
+                // Drop them on successful backup finish or when dropping the env after cleanup in
+                // case of errors. The former is required for immediate subsequent backups (e.g.
+                // during a push sync) to be able to lock the group and snapshots.
+                let chunk_store_guard = datastore.try_shared_chunk_store_lock()?;
+                let backup_lock_guards =
+                    BackupLockGuards::new(last_guard, group_guard, snap_guard, chunk_store_guard);
+
                 let mut env = BackupEnvironment::new(
                     env_type,
                     auth_id,
                     worker.clone(),
                     datastore,
                     backup_dir,
-                );
+                    no_cache,
+                    backup_lock_guards,
+                )?;
 
                 env.debug = debug;
                 env.last_backup = last_backup;
@@ -234,83 +253,94 @@ fn upgrade_to_backup_protocol(
                     .and_then(move |conn| {
                         env2.debug("protocol upgrade done");
 
-                        let mut http = hyper::server::conn::Http::new();
-                        http.http2_only(true);
+                        let mut http =
+                            hyper::server::conn::http2::Builder::new(ExecInheritLogContext);
                         // increase window size: todo - find optiomal size
                         let window_size = 32 * 1024 * 1024; // max = (1 << 31) - 2
-                        http.http2_initial_stream_window_size(window_size);
-                        http.http2_initial_connection_window_size(window_size);
-                        http.http2_max_frame_size(4 * 1024 * 1024);
+                        http.initial_stream_window_size(window_size);
+                        http.initial_connection_window_size(window_size);
+                        http.max_frame_size(4 * 1024 * 1024);
 
                         let env3 = env2.clone();
-                        http.serve_connection(conn, service).map(move |result| {
-                            match result {
-                                Err(err) => {
-                                    // Avoid  Transport endpoint is not connected (os error 107)
-                                    // fixme: find a better way to test for that error
-                                    if err.to_string().starts_with("connection error")
-                                        && env3.finished()
-                                    {
-                                        Ok(())
-                                    } else {
-                                        Err(Error::from(err))
+                        http.serve_connection(conn, TowerToHyperService::new(service))
+                            .map(move |result| {
+                                match result {
+                                    Err(err) => {
+                                        // Avoid  Transport endpoint is not connected (os error 107)
+                                        // fixme: find a better way to test for that error
+                                        if err.to_string().starts_with("connection error")
+                                            && env3.finished()
+                                        {
+                                            Ok(())
+                                        } else {
+                                            Err(Error::from(err))
+                                        }
                                     }
+                                    Ok(()) => Ok(()),
                                 }
-                                Ok(()) => Ok(()),
-                            }
-                        })
+                            })
                     });
                 let mut abort_future = abort_future.map(|_| Err(format_err!("task aborted")));
 
-                async move {
-                    // keep flock until task ends
-                    let _group_guard = _group_guard;
-                    let snap_guard = snap_guard;
-                    let _last_guard = _last_guard;
+                let res = select! {
+                    req = req_fut => req,
+                    abrt = abort_future => abrt,
+                };
+                if benchmark {
+                    env.log("benchmark finished successfully");
+                    proxmox_async::runtime::block_in_place(|| {
+                        env.datastore.remove_backup_dir(
+                            env.backup_dir.backup_ns(),
+                            env.backup_dir.as_ref(),
+                            true,
+                        )
+                    })?;
+                    return Ok(());
+                }
 
-                    let res = select! {
-                        req = req_fut => req,
-                        abrt = abort_future => abrt,
-                    };
-                    if benchmark {
-                        env.log("benchmark finished successfully");
-                        proxmox_async::runtime::block_in_place(|| env.remove_backup())?;
-                        return Ok(());
+                let verify = |env: BackupEnvironment| {
+                    if let Err(err) = env.verify_after_complete() {
+                        env.log(format!(
+                            "backup finished, but starting the requested verify task failed: {err}"
+                        ));
                     }
+                };
 
-                    let verify = |env: BackupEnvironment| {
-                        if let Err(err) = env.verify_after_complete(snap_guard) {
-                            env.log(format!(
-                                "backup finished, but starting the requested verify task failed: {}",
-                                err
-                            ));
-                        }
-                    };
-
-                    match (res, env.ensure_finished()) {
-                        (Ok(_), Ok(())) => {
-                            env.log("backup finished successfully");
-                            verify(env);
-                            Ok(())
-                        }
-                        (Err(err), Ok(())) => {
-                            // ignore errors after finish
-                            env.log(format!("backup had errors but finished: {}", err));
-                            verify(env);
-                            Ok(())
-                        }
-                        (Ok(_), Err(err)) => {
-                            env.log(format!("backup ended and finish failed: {}", err));
-                            env.log("removing unfinished backup");
-                            proxmox_async::runtime::block_in_place(|| env.remove_backup())?;
-                            Err(err)
-                        }
-                        (Err(err), Err(_)) => {
-                            env.log(format!("backup failed: {}", err));
-                            env.log("removing failed backup");
-                            proxmox_async::runtime::block_in_place(|| env.remove_backup())?;
-                            Err(err)
-                        }
+                match (res, env.ensure_finished()) {
+                    (Ok(_), Ok(())) => {
+                        env.log("backup finished successfully");
+                        verify(env);
+                        Ok(())
+                    }
+                    (Err(err), Ok(())) => {
+                        // ignore errors after finish
+                        env.log(format!("backup had errors but finished: {err}"));
+                        verify(env);
+                        Ok(())
+                    }
+                    (Ok(_), Err(err)) => {
+                        env.log(format!("backup ended and finish failed: {err}"));
+                        env.log("removing unfinished backup");
+                        proxmox_async::runtime::block_in_place(|| {
+                            env.datastore.remove_backup_dir(
+                                env.backup_dir.backup_ns(),
+                                env.backup_dir.as_ref(),
+                                true,
+                            )
+                        })?;
+                        Err(err)
+                    }
+                    (Err(err), Err(_)) => {
+                        env.log(format!("backup failed: {err}"));
+                        env.log("removing failed backup");
+                        proxmox_async::runtime::block_in_place(|| {
+                            env.datastore.remove_backup_dir(
+                                env.backup_dir.backup_ns(),
+                                env.backup_dir.as_ref(),
+                                true,
+                            )
+                        })?;
+                        Err(err)
                     }
                 }
             },
@@ -401,20 +431,20 @@ fn create_dynamic_index(
 ) -> Result<Value, Error> {
     let env: &BackupEnvironment = rpcenv.as_ref();
 
-    let name = required_string_param(&param, "archive-name")?.to_owned();
+    let name = required_string_param(&param, "archive-name")?;
+    let archive_name = BackupArchiveName::try_from_strict(name)?;
 
-    let archive_name = name.clone();
-    if !archive_name.ends_with(".didx") {
-        bail!("wrong archive extension: '{}'", archive_name);
+    if archive_name.archive_type() != ArchiveType::DynamicIndex {
+        bail!("wrong archive extension: '{}'", archive_name.as_ref());
     }
 
     let mut path = env.backup_dir.relative_path();
-    path.push(archive_name);
+    path.push(archive_name.as_ref());
 
     let index = env.datastore.create_dynamic_writer(&path)?;
-    let wid = env.register_dynamic_writer(index, name)?;
+    let wid = env.register_dynamic_writer(index, archive_name)?;
 
-    env.log(format!("created new dynamic index {} ({:?})", wid, path));
+    env.log(format!("created new dynamic index {wid} ({path:?})"));
 
     Ok(json!(wid))
 }
@@ -428,7 +458,7 @@ pub const API_METHOD_CREATE_FIXED_INDEX: ApiMethod = ApiMethod::new(
             ("archive-name", false, &BACKUP_ARCHIVE_NAME_SCHEMA),
             (
                 "size",
-                false,
+                true,
                 &IntegerSchema::new("File size.").minimum(1).schema()
             ),
             (
@@ -451,25 +481,30 @@ fn create_fixed_index(
 ) -> Result<Value, Error> {
     let env: &BackupEnvironment = rpcenv.as_ref();
 
-    let name = required_string_param(&param, "archive-name")?.to_owned();
-    let size = required_integer_param(&param, "size")? as usize;
+    let name = required_string_param(&param, "archive-name")?;
+    let archive_name = BackupArchiveName::try_from_strict(name)?;
+    let size = param["size"].as_u64();
     let reuse_csum = param["reuse-csum"].as_str();
 
-    let archive_name = name.clone();
-    if !archive_name.ends_with(".fidx") {
-        bail!("wrong archive extension: '{}'", archive_name);
+    if archive_name.archive_type() != ArchiveType::FixedIndex {
+        bail!("wrong archive extension: '{}'", archive_name.as_ref());
     }
 
     let mut path = env.backup_dir.relative_path();
-    path.push(&archive_name);
+    path.push(archive_name.as_ref());
 
-    let chunk_size = 4096 * 1024; // todo: ??
+    let chunk_size = FIXED_CHUNK_SIZE;
 
     // do incremental backup if csum is set
     let mut reader = None;
     let mut incremental = false;
     if let Some(csum) = reuse_csum {
         incremental = true;
+
+        if size.is_none() {
+            bail!("size is required for incremental backups");
+        }
+
         let last_backup = match &env.last_backup {
             Some(info) => info,
             None => {
@@ -478,7 +513,7 @@ fn create_fixed_index(
         };
 
         let mut last_path = last_backup.backup_dir.relative_path();
-        last_path.push(&archive_name);
+        last_path.push(archive_name.as_ref());
 
         let index = match env.datastore.open_fixed_reader(last_path) {
             Ok(index) => index,
@@ -503,12 +538,20 @@ fn create_fixed_index(
     let mut writer = env.datastore.create_fixed_writer(&path, size, chunk_size)?;
 
     if let Some(reader) = reader {
+        // compares chunk count instead of size for backwards compatibility
+        if writer.index_length() != reader.index_count() {
+            bail!(
+                "cannot reuse index - index sizes not equal ({} != {})",
+                writer.index_length(),
+                reader.index_count()
+            );
+        }
         writer.clone_data_from(&reader)?;
     }
 
-    let wid = env.register_fixed_writer(writer, name, size, chunk_size as u32, incremental)?;
+    let wid = env.register_fixed_writer(writer, archive_name, size, chunk_size, incremental)?;
 
-    env.log(format!("created new fixed index {} ({:?})", wid, path));
+    env.log(format!("created new fixed index {wid} ({path:?})"));
 
     Ok(json!(wid))
 }
@@ -579,8 +622,7 @@ fn dynamic_append(
         env.dynamic_writer_append_chunk(wid, offset, size, &digest)?;
 
         env.debug(format!(
-            "successfully added chunk {} to dynamic index {} (offset {}, size {})",
-            digest_str, wid, offset, size
+            "successfully added chunk {digest_str} to dynamic index {wid} (offset {offset}, size {size})"
         ));
     }
 
@@ -653,8 +695,7 @@ fn fixed_append(
         env.fixed_writer_append_chunk(wid, offset, size, &digest)?;
 
         env.debug(format!(
-            "successfully added chunk {} to fixed index {} (offset {}, size {})",
-            digest_str, wid, offset, size
+            "successfully added chunk {digest_str} to fixed index {wid} (offset {offset}, size {size})"
         ));
     }
 
@@ -717,7 +758,7 @@ fn close_dynamic_index(
 
     env.dynamic_writer_close(wid, chunk_count, size, csum)?;
 
-    env.log(format!("successfully closed dynamic index {}", wid));
+    env.log(format!("successfully closed dynamic index {wid}"));
 
     Ok(Value::Null)
 }
@@ -739,7 +780,7 @@ pub const API_METHOD_CLOSE_FIXED_INDEX: ApiMethod = ApiMethod::new(
             (
                 "chunk-count",
                 false,
-                &IntegerSchema::new("Chunk count. This is used to verify that the server got all chunks. Ignored for incremental backups.")
+                &IntegerSchema::new("Number of new and re-indexed chunks. Used to verify that the server got all chunk digests.")
                     .minimum(0)
                     .schema()
             ),
@@ -770,7 +811,7 @@ fn close_fixed_index(
 
     env.fixed_writer_close(wid, chunk_count, size, csum)?;
 
-    env.log(format!("successfully closed fixed index {}", wid));
+    env.log(format!("successfully closed fixed index {wid}"));
 
     Ok(Value::Null)
 }
@@ -820,7 +861,7 @@ pub const API_METHOD_DOWNLOAD_PREVIOUS: ApiMethod = ApiMethod::new(
 
 fn download_previous(
     _parts: Parts,
-    _req_body: Body,
+    _req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
@@ -839,7 +880,7 @@ fn download_previous(
         path.push(&archive_name);
 
         {
-            let index: Option<Box<dyn IndexFile>> = match archive_type(&archive_name)? {
+            let index: Option<Box<dyn IndexFile>> = match ArchiveType::from_path(&archive_name)? {
                 ArchiveType::FixedIndex => {
                     let index = env.datastore.open_fixed_reader(&path)?;
                     Some(Box::new(index))
@@ -852,8 +893,8 @@ fn download_previous(
             };
             if let Some(index) = index {
                 env.log(format!(
-                    "register chunks in '{}' from previous backup.",
-                    archive_name
+                    "register chunks in '{archive_name}' from previous backup '{}'.",
+                    last_backup.backup_dir.dir(),
                 ));
 
                 for pos in 0..index.index_count() {
@@ -864,7 +905,10 @@ fn download_previous(
             }
         }
 
-        env.log(format!("download '{}' from previous backup.", archive_name));
+        env.log(format!(
+            "download '{archive_name}' from previous backup '{}'.",
+            last_backup.backup_dir.dir(),
+        ));
         crate::api2::helpers::create_download_response(path).await
     }
     .boxed()

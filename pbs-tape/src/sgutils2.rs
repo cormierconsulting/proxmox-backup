@@ -10,7 +10,7 @@ use std::ffi::CStr;
 use std::os::unix::io::AsRawFd;
 use std::ptr::NonNull;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use endian_trait::Endian;
 use libc::{c_char, c_int};
 use serde::{Deserialize, Serialize};
@@ -32,10 +32,10 @@ impl std::fmt::Display for SenseInfo {
             .unwrap_or_else(|| format!("Invalid sense {:02X}", self.sense_key));
 
         if self.asc == 0 && self.ascq == 0 {
-            write!(f, "{}", sense_text)
+            write!(f, "{sense_text}")
         } else {
             let additional_sense_text = get_asc_ascq_string(self.asc, self.ascq);
-            write!(f, "{}, {}", sense_text, additional_sense_text)
+            write!(f, "{sense_text}, {additional_sense_text}")
         }
     }
 }
@@ -363,8 +363,11 @@ pub const SCSI_PT_RESULT_SENSE: c_int = 2;
 pub const SCSI_PT_RESULT_TRANSPORT_ERR: c_int = 3;
 pub const SCSI_PT_RESULT_OS_ERR: c_int = 4;
 
+// SAFETY:
+// * We link against libsgutils2 because of the link attribute.
+// * The signatures match the C definitions in /usr/include/scsi/{sg_lib,sg_pt}.h
 #[link(name = "sgutils2")]
-extern "C" {
+unsafe extern "C" {
 
     #[allow(dead_code)]
     fn scsi_pt_open_device(device_name: *const c_char, read_only: bool, verbose: c_int) -> c_int;
@@ -398,8 +401,8 @@ extern "C" {
         asc: c_int,
         ascq: c_int,
         buff_len: c_int,
-        buffer: *mut c_char,
-    ) -> *const c_char;
+        buff: *mut c_char,
+    ) -> *mut c_char;
 }
 
 /// Safe interface to run RAW SCSI commands
@@ -413,6 +416,10 @@ pub struct SgRaw<'a, F> {
 /// Get the string associated with ASC/ASCQ values
 pub fn get_asc_ascq_string(asc: u8, ascq: u8) -> String {
     let mut buffer = [0u8; 1024];
+    // SAFETY:
+    // * asc and ascq are within the expected u8 range
+    // * The length fits into c_int without overflow.
+    // * as_mut_ptr returns writable memory of the corresponding length.
     let res = unsafe {
         sg_get_asc_ascq_str(
             asc as c_int,
@@ -427,9 +434,15 @@ pub fn get_asc_ascq_string(asc: u8, ascq: u8) -> String {
             // just to be safe
             bail!("unexpected NULL ptr");
         }
+        // SAFETY:
+        // * sg_get_asc_ascq_str wrote a zero terminated string into buffer.
+        // * It returns the pointer to the start of the buffer, which is not
+        //   null, and valid for reads, because it hasn't been invalidated
+        //   by another use of buffer.
+        // * buffer outlives the created CStr
         Ok(unsafe { CStr::from_ptr(res) }.to_str()?.to_owned())
     })
-    .unwrap_or_else(|_err: Error| format!("ASC={:02x}x, ASCQ={:02x}x", asc, ascq))
+    .unwrap_or_else(|_err: Error| format!("ASC={asc:02x}x, ASCQ={ascq:02x}x"))
 }
 
 /// Allocate a page aligned buffer
@@ -507,16 +520,16 @@ impl<'a, F: AsRawFd> SgRaw<'a, F> {
         match res {
             SCSI_PT_DO_START_OK => { /* Ok */ }
             SCSI_PT_DO_BAD_PARAMS => {
-                return Err(format_err!("do_scsi_pt failed - bad pass through setup").into())
+                return Err(format_err!("do_scsi_pt failed - bad pass through setup").into());
             }
             SCSI_PT_DO_TIMEOUT => return Err(format_err!("do_scsi_pt failed - timeout").into()),
             code if code < 0 => {
                 let errno = unsafe { get_scsi_pt_os_err(ptvp.as_ptr()) };
-                let err = nix::errno::Errno::from_i32(errno);
+                let err = nix::errno::Errno::from_raw(errno);
                 return Err(format_err!("do_scsi_pt failed with err {}", err).into());
             }
             unknown => {
-                return Err(format_err!("do_scsi_pt failed: unknown error {}", unknown).into())
+                return Err(format_err!("do_scsi_pt failed: unknown error {}", unknown).into());
             }
         }
 
@@ -594,7 +607,7 @@ impl<'a, F: AsRawFd> SgRaw<'a, F> {
             }
             SCSI_PT_RESULT_OS_ERR => {
                 let errno = unsafe { get_scsi_pt_os_err(ptvp.as_ptr()) };
-                let err = nix::errno::Errno::from_i32(errno);
+                let err = nix::errno::Errno::from_raw(errno);
                 Err(format_err!("scsi command failed with err {}", err).into())
             }
             unknown => {
@@ -604,13 +617,15 @@ impl<'a, F: AsRawFd> SgRaw<'a, F> {
     }
 
     /// Run the specified RAW SCSI command
+    ///
+    /// The transfer buffer passed to [`SgRaw::new`] is used as data-in buffer.
+    /// Commands without a data transfer phase must be run with a buffer size of
+    /// zero, so that no transfer is set up at all and the returned slice stays
+    /// empty. Otherwise such a command asks the device for data it never sends,
+    /// which some devices reject outright.
     pub fn do_command(&mut self, cmd: &[u8]) -> Result<&[u8], ScsiError> {
         if !unsafe { sg_is_scsi_cdb(cmd.as_ptr(), cmd.len() as c_int) } {
             return Err(format_err!("no valid SCSI command").into());
-        }
-
-        if self.buffer.len() < 16 {
-            return Err(format_err!("input buffer too small").into());
         }
 
         let mut ptvp = self.create_scsi_pt_obj()?;
@@ -618,6 +633,11 @@ impl<'a, F: AsRawFd> SgRaw<'a, F> {
         unsafe { set_scsi_pt_cdb(ptvp.as_mut_ptr(), cmd.as_ptr(), cmd.len() as c_int) };
 
         self.do_scsi_pt_checked(&mut ptvp)?;
+
+        if self.buffer.is_empty() {
+            // no data transfer was set up, so there is nothing to read
+            return Ok(&[]);
+        }
 
         let resid = unsafe { get_scsi_pt_resid(ptvp.as_ptr()) } as usize;
         if resid > self.buffer.len() {
@@ -697,10 +717,12 @@ impl<'a, F: AsRawFd> SgRaw<'a, F> {
 
 /// Converts SCSI ASCII text into String, trim zero and spaces
 pub fn scsi_ascii_to_string(data: &[u8]) -> String {
-    String::from_utf8_lossy(data)
-        .trim_matches(char::from(0))
-        .trim()
-        .to_string()
+    let mut view = data;
+
+    if let Some(idx) = data.iter().position(|c| *c == 0u8) {
+        view = &view[..idx];
+    }
+    String::from_utf8_lossy(view).trim().to_string()
 }
 
 /// Read SCSI Inquiry page
@@ -1011,4 +1033,38 @@ pub fn scsi_request_sense<F: AsRawFd>(file: &mut F) -> Result<RequestSenseFixed,
     .map_err(|err: Error| format_err!("decode request sense failed - {}", err))?;
 
     Ok(sense)
+}
+
+#[cfg(test)]
+mod test {
+    use crate::sgutils2::scsi_ascii_to_string;
+
+    #[test]
+    fn test_scsi_ascii_to_string() {
+        fn test(input: &'static str, expected: &'static str) {
+            let output = scsi_ascii_to_string(input.as_bytes());
+            assert_eq!(&output, expected);
+        }
+
+        test("TAPE00L1", "TAPE00L1");
+        test("TAPE00L1  ", "TAPE00L1");
+        test("TAPE00L1               ", "TAPE00L1");
+        test("TAPE00L1 \0", "TAPE00L1");
+        test("TAPE00L1  \0\0", "TAPE00L1");
+        test("TAPE00L1\0", "TAPE00L1");
+        test("TAPE00L1\0 ", "TAPE00L1");
+        test("TAPE00L1\0\0  ", "TAPE00L1");
+        test("TAPE0\0L1\0\0  ", "TAPE0");
+        test("TAPE0 \0L1  ", "TAPE0");
+        test("\0TAPE00L1", "");
+        test(" TAPE00L1", "TAPE00L1");
+        test("", "");
+        test(" ", "");
+        test("  ", "");
+        test("\0", "");
+        test("\0\0", "");
+        test("\0 ", "");
+        test(" \0 ", "");
+        test("  \0\0  ", "");
+    }
 }

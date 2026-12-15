@@ -5,29 +5,30 @@ use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context as AnyhowContext, Error};
-use futures::future::BoxFuture;
+use anyhow::{Context as _, Error, bail};
 use futures::FutureExt;
+use futures::future::BoxFuture;
 
 use proxmox_human_byte::HumanByte;
 use proxmox_router::cli::{CliCommand, CliCommandMap, CommandLineInterface};
 use proxmox_schema::api;
 
-use pbs_api_types::{BackupNamespace, BackupPart};
+use pbs_api_types::{BackupArchiveName, BackupNamespace, BackupPart};
 use pbs_client::tools::key_source::{
-    crypto_parameters, format_key_source, get_encryption_key_password, KEYFD_SCHEMA,
+    IGNORE_MISSING_SIGNATURE_SCHEMA, KEYFD_SCHEMA, crypto_parameters, format_key_source,
+    get_encryption_key_password,
 };
 use pbs_client::tools::{
     complete_archive_name, complete_group_or_snapshot, connect, extract_repository_from_value,
-    REPO_URL_SCHEMA,
+    optional_ns_param,
 };
-use pbs_client::{BackupReader, BackupRepository, RemoteChunkReader};
+use pbs_client::{BackupReader, BackupRepository, BackupTargetArgs, RemoteChunkReader};
 use pbs_datastore::dynamic_index::{BufferedDynamicReader, DynamicIndexReader, LocalDynamicReadAt};
 use pbs_datastore::index::IndexFile;
 use pbs_key_config::decrypt_key;
 use pbs_tools::crypt_config::CryptConfig;
-use pxar::accessor::ReadAt;
 use pxar::EntryKind;
+use pxar::accessor::ReadAt;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -57,10 +58,6 @@ pub fn diff_commands() -> CommandLineInterface {
 #[api(
     input: {
         properties: {
-            "ns": {
-                type: BackupNamespace,
-                optional: true,
-            },
             "prev-snapshot": {
                 description: "Path for the first snapshot.",
                 type: String,
@@ -70,12 +67,11 @@ pub fn diff_commands() -> CommandLineInterface {
                 type: String,
             },
             "archive-name": {
-                description: "Name of the .pxar archive",
-                type: String,
+                type: BackupArchiveName,
             },
-            "repository": {
-                optional: true,
-                schema: REPO_URL_SCHEMA,
+            repo: {
+                type: BackupTargetArgs,
+                flatten: true,
             },
             "keyfile": {
                 optional: true,
@@ -84,6 +80,10 @@ pub fn diff_commands() -> CommandLineInterface {
             },
             "keyfd": {
                 schema: KEYFD_SCHEMA,
+                optional: true,
+            },
+            "ignore-missing-signature": {
+                schema: IGNORE_MISSING_SIGNATURE_SCHEMA,
                 optional: true,
             },
             "compare-content": {
@@ -106,16 +106,15 @@ pub fn diff_commands() -> CommandLineInterface {
 async fn diff_archive_cmd(
     prev_snapshot: String,
     snapshot: String,
-    archive_name: String,
+    archive_name: BackupArchiveName,
     compare_content: bool,
     color: Option<ColorMode>,
-    ns: Option<BackupNamespace>,
     param: Value,
 ) -> Result<(), Error> {
     let repo = extract_repository_from_value(&param)?;
 
     let color = color.unwrap_or_default();
-    let namespace = ns.unwrap_or_else(BackupNamespace::root);
+    let namespace = optional_ns_param(&param)?;
 
     let crypto = crypto_parameters(&param)?;
 
@@ -123,9 +122,8 @@ async fn diff_archive_cmd(
         None => None,
         Some(key) => {
             let (key, _created, _fingerprint) = decrypt_key(&key.key, &get_encryption_key_password)
-                .map_err(|err| {
+                .inspect_err(|_err| {
                     log::error!("{}", format_key_source(&key.source, "encryption"));
-                    err
                 })?;
             let crypt_config = CryptConfig::new(key)?;
             Some(Arc::new(crypt_config))
@@ -136,16 +134,16 @@ async fn diff_archive_cmd(
         repo,
         crypt_config,
         namespace,
+        ignore_missing_signature: param["ignore-missing-signature"].as_bool().unwrap_or(false),
     };
 
     let output_params = OutputParams { color };
 
-    if archive_name.ends_with(".pxar") {
-        let file_name = format!("{}.didx", archive_name);
+    if archive_name.ends_with(".pxar.didx") {
         diff_archive(
             &prev_snapshot,
             &snapshot,
-            &file_name,
+            &archive_name,
             &repo_params,
             compare_content,
             &output_params,
@@ -161,7 +159,7 @@ async fn diff_archive_cmd(
 async fn diff_archive(
     snapshot_a: &str,
     snapshot_b: &str,
-    file_name: &str,
+    file_name: &BackupArchiveName,
     repo_params: &RepoParams,
     compare_contents: bool,
     output_params: &OutputParams,
@@ -241,6 +239,7 @@ struct RepoParams {
     repo: BackupRepository,
     crypt_config: Option<Arc<CryptConfig>>,
     namespace: BackupNamespace,
+    ignore_missing_signature: bool,
 }
 
 struct OutputParams {
@@ -249,12 +248,14 @@ struct OutputParams {
 
 async fn open_dynamic_index(
     snapshot: &str,
-    archive_name: &str,
+    archive_name: &BackupArchiveName,
     params: &RepoParams,
 ) -> Result<(DynamicIndexReader, Accessor), Error> {
     let backup_reader = create_backup_reader(snapshot, params).await?;
 
-    let (manifest, _) = backup_reader.download_manifest().await?;
+    let (manifest, _) = backup_reader
+        .download_manifest(params.ignore_missing_signature)
+        .await?;
     manifest.check_fingerprint(params.crypt_config.as_ref().map(Arc::as_ref))?;
 
     let index = backup_reader
@@ -277,7 +278,7 @@ async fn open_dynamic_index(
     let reader = BufferedDynamicReader::new(index, chunk_reader);
     let archive_size = reader.archive_size();
     let reader: Arc<dyn ReadAt + Send + Sync> = Arc::new(LocalDynamicReadAt::new(reader));
-    let accessor = Accessor::new(reader, archive_size).await?;
+    let accessor = Accessor::new(pxar::PxarVariant::Unified(reader), archive_size).await?;
 
     Ok((lookup_index, accessor))
 }
@@ -374,8 +375,7 @@ fn visit_directory<'f, 'c>(
 
                         entries.extend(
                             visit_directory(&new_dir, index, &dir_path, chunk_list, chunk_diff)
-                                .await?
-                                .into_iter(),
+                                .await?,
                         );
                         break;
                     }
@@ -621,11 +621,7 @@ impl FileEntryPrinter {
     }
 
     fn change_indicator(&self, changed: bool) -> &'static str {
-        if changed {
-            "*"
-        } else {
-            " "
-        }
+        if changed { "*" } else { " " }
     }
 
     fn set_color_if_changed(&mut self, changed: bool) -> Result<(), Error> {
@@ -787,7 +783,7 @@ impl FileEntryPrinter {
         Ok(())
     }
 
-    fn write_column_seperator(&mut self) -> Result<(), Error> {
+    fn write_column_separator(&mut self) -> Result<(), Error> {
         write!(self.stream, " ")?;
         Ok(())
     }
@@ -800,25 +796,25 @@ impl FileEntryPrinter {
         operation: FileOperation,
     ) -> Result<(), Error> {
         self.write_operation(operation)?;
-        self.write_column_seperator()?;
+        self.write_column_separator()?;
 
         self.write_entry_type(entry, changed.entry_type)?;
-        self.write_column_seperator()?;
+        self.write_column_separator()?;
 
         self.write_uid(entry, changed.uid)?;
-        self.write_column_seperator()?;
+        self.write_column_separator()?;
 
         self.write_gid(entry, changed.gid)?;
-        self.write_column_seperator()?;
+        self.write_column_separator()?;
 
         self.write_mode(entry, changed.mode)?;
-        self.write_column_seperator()?;
+        self.write_column_separator()?;
 
         self.write_filesize(entry, changed.size)?;
-        self.write_column_seperator()?;
+        self.write_column_separator()?;
 
         self.write_mtime(entry, changed.mtime)?;
-        self.write_column_seperator()?;
+        self.write_column_separator()?;
 
         self.write_file_name(entry, changed.content)?;
         writeln!(self.stream)?;
@@ -890,6 +886,28 @@ mod tests {
 
             Poll::Ready(res.map(|_| ()))
         }
+    }
+
+    #[test]
+    fn test_ignore_missing_signature_parameter() -> Result<(), Error> {
+        let parameters = &API_METHOD_DIFF_ARCHIVE_CMD.parameters;
+        let defaults = parameters.parse_parameter_strings(&[], false)?;
+        assert!(
+            !defaults["ignore-missing-signature"]
+                .as_bool()
+                .unwrap_or(false)
+        );
+        for ignore_missing_signature in [false, true] {
+            let parsed = parameters.parse_parameter_strings(
+                &[(
+                    "ignore-missing-signature".to_string(),
+                    ignore_missing_signature.to_string(),
+                )],
+                false,
+            )?;
+            assert_eq!(parsed["ignore-missing-signature"], ignore_missing_signature);
+        }
+        Ok(())
     }
 
     #[test]

@@ -5,8 +5,8 @@
 //! initramfs intended for a linux kernel.
 use std::ffi::{CStr, CString};
 
-use anyhow::{bail, Error};
-use tokio::io::{copy, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use anyhow::{Error, bail};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy};
 
 #[derive(Default)]
 pub struct Entry {
@@ -76,7 +76,7 @@ pub async fn append_trailer<W: AsyncWrite + Unpin>(target: W) -> Result<(), Erro
 
 async fn print_cpio_hex<W: AsyncWrite + Unpin>(target: &mut W, value: u64) -> Result<(), Error> {
     target
-        .write_all(format!("{:08x}", value).as_bytes())
+        .write_all(format!("{value:08x}").as_bytes())
         .await
         .map_err(|e| e.into())
 }

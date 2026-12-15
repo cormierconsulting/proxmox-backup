@@ -1,11 +1,11 @@
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use serde_json::Value;
 
-use proxmox_router::{cli::*, ApiHandler, RpcEnvironment};
+use proxmox_router::{ApiHandler, RpcEnvironment, cli::*};
 use proxmox_schema::api;
 use proxmox_subscription::{ProductType, SubscriptionInfo};
 
-use proxmox_backup::api2::{self, node::subscription::subscription_file_opts};
+use proxmox_backup::api2;
 
 use pbs_buildcfg::PROXMOX_BACKUP_SUBSCRIPTION_FN;
 
@@ -47,7 +47,7 @@ fn get(param: Value, rpcenv: &mut dyn RpcEnvironment) -> Result<Value, Error> {
 )]
 /// (Internal use only!) Set a signed subscription info blob as offline key
 pub fn set_offline_subscription_key(data: String) -> Result<(), Error> {
-    let mut info: SubscriptionInfo = serde_json::from_slice(&base64::decode(data)?)?;
+    let mut info: SubscriptionInfo = serde_json::from_slice(&proxmox_base64::decode(data)?)?;
     if !info.is_signed() {
         bail!("Offline subscription key must be signed!");
     }
@@ -57,12 +57,16 @@ pub fn set_offline_subscription_key(data: String) -> Result<(), Error> {
         bail!("Subscription is not a PBS subscription ({product_type})!");
     }
 
+    if let Some(key) = info.key.as_deref() {
+        api2::node::subscription::check_key_arch(key)?;
+    }
+
     info.check_signature(&[proxmox_subscription::files::DEFAULT_SIGNING_KEY]);
     info.check_age(false);
     info.check_server_id();
     proxmox_subscription::files::write_subscription(
         PROXMOX_BACKUP_SUBSCRIPTION_FN,
-        subscription_file_opts()?,
+        proxmox_product_config::privileged_create_options(),
         &info,
     )?;
     Ok(())

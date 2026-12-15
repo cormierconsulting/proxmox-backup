@@ -1,21 +1,21 @@
 use std::collections::HashSet;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 
-use proxmox_router::{list_subdirs_api_method, Permission, Router, RpcEnvironment, SubdirMap};
+use proxmox_router::{Permission, Router, RpcEnvironment, SubdirMap, list_subdirs_api_method};
 use proxmox_schema::{api, param_bail};
 use proxmox_uuid::Uuid;
 
 use pbs_api_types::{
-    Authid, MediaContentEntry, MediaContentListFilter, MediaListEntry, MediaPoolConfig,
-    MediaSetListEntry, MediaStatus, CHANGER_NAME_SCHEMA, MEDIA_LABEL_SCHEMA,
-    MEDIA_POOL_NAME_SCHEMA, MEDIA_UUID_SCHEMA, PRIV_TAPE_AUDIT, VAULT_NAME_SCHEMA,
+    Authid, CHANGER_NAME_SCHEMA, MEDIA_LABEL_SCHEMA, MEDIA_POOL_NAME_SCHEMA, MEDIA_UUID_SCHEMA,
+    MediaContentEntry, MediaContentListFilter, MediaListEntry, MediaPoolConfig, MediaSetListEntry,
+    MediaStatus, PRIV_TAPE_AUDIT, PRIV_TAPE_MODIFY, PRIV_TAPE_WRITE, VAULT_NAME_SCHEMA,
 };
 use pbs_config::CachedUserInfo;
 
 use crate::tape::{
-    changer::update_online_status, media_catalog_snapshot_list, Inventory, MediaCatalog, MediaPool,
-    TAPE_STATUS_DIR,
+    Inventory, MediaCatalog, MediaPool, TAPE_STATUS_DIR, changer::update_online_status,
+    media_catalog_snapshot_list,
 };
 
 #[api(
@@ -133,7 +133,7 @@ pub async fn list_media(
             if let Err(err) =
                 update_online_status(TAPE_STATUS_DIR, update_status_changer.as_deref())
             {
-                eprintln!("{}", err);
+                eprintln!("{err}");
                 eprintln!("update online media status failed - using old state");
             }
         }
@@ -244,7 +244,7 @@ pub async fn list_media(
         let media_id = inventory.lookup_media(uuid).unwrap();
 
         if let Some(pool) = media_id.pool() {
-            if config.sections.get(&pool).is_some() {
+            if config.sections.contains_key(&pool) {
                 continue;
             }
 
@@ -305,6 +305,9 @@ pub async fn list_media(
             },
         },
     },
+    access: {
+        permission: &Permission::Privilege(&["tape"], PRIV_TAPE_MODIFY, false),
+    },
 )]
 /// Change Tape location to vault (if given), or offline.
 pub fn move_tape(
@@ -361,6 +364,9 @@ pub fn move_tape(
                 optional: true,
             },
         },
+    },
+    access: {
+        permission: &Permission::Privilege(&["tape"], PRIV_TAPE_WRITE, false),
     },
 )]
 /// Destroy media (completely remove from database)
@@ -552,6 +558,9 @@ pub fn get_media_status(uuid: Uuid) -> Result<MediaStatus, Error> {
                 optional: true,
             },
         },
+    },
+    access: {
+        permission: &Permission::Privilege(&["tape"], PRIV_TAPE_MODIFY, false),
     },
 )]
 /// Update media status (None, 'full', 'damaged' or 'retired')

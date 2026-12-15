@@ -4,14 +4,14 @@ use std::future::Future;
 use std::hash::BuildHasher;
 use std::pin::Pin;
 
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use proxmox_router::cli::*;
 use proxmox_schema::api;
 
-use pbs_api_types::{file_restore::FileRestoreFormat, BackupDir, BackupNamespace};
+use pbs_api_types::{BackupDir, BackupNamespace, file_restore::FileRestoreFormat};
 use pbs_client::BackupRepository;
 use pbs_datastore::catalog::ArchiveEntry;
 use pbs_datastore::manifest::BackupManifest;
@@ -37,7 +37,7 @@ pub type Async<R> = Pin<Box<dyn Future<Output = R> + Send>>;
 
 /// An abstract implementation for retrieving data out of a block file backup
 pub trait BlockRestoreDriver {
-    /// List ArchiveEntrys for the given image file and path
+    /// List ArchiveEntries for the given image file and path
     fn data_list(
         &self,
         details: SnapRestoreDetails,
@@ -71,13 +71,14 @@ pub trait BlockRestoreDriver {
 
 #[api()]
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq, Clone, Copy)]
+/// The block driver type to use.
 pub enum BlockDriverType {
     /// Uses a small QEMU/KVM virtual machine to map images securely. Requires PVE-patched QEMU.
     Qemu,
 }
 
 impl BlockDriverType {
-    fn resolve(&self) -> impl BlockRestoreDriver {
+    fn resolve(&self) -> impl BlockRestoreDriver + use<> {
         match self {
             BlockDriverType::Qemu => QemuBlockDriver {},
         }
@@ -137,12 +138,12 @@ pub async fn status(driver: Option<BlockDriverType>, param: Value) -> Result<(),
             continue;
         }
 
-        let drv_name = format!("{:?}", dt);
+        let drv_name = format!("{dt:?}");
         let drv = dt.resolve();
         match drv.status().await {
             Ok(data) if data.is_empty() => {
                 if text {
-                    println!("{}: no mappings", drv_name);
+                    println!("{drv_name}: no mappings");
                 } else {
                     ret[drv_name] = json!({});
                 }

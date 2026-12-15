@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 
 use proxmox_io::ReadExt;
 
@@ -12,6 +12,7 @@ bitflags::bitflags! {
     /// Tape Alert Flags
     ///
     /// See LTO SCSI Reference LOG_SENSE - LP 2Eh: TapeAlerts
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct TapeAlertFlags: u64 {
         #[allow(clippy::eq_op)]
         const READ_WARNING = 1 << (0x0001 -1);

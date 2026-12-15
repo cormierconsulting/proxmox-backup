@@ -2,27 +2,30 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use futures::*;
 use hex::FromHex;
+use http_body_util::{BodyDataStream, BodyExt};
+use hyper::body::Incoming;
 use hyper::http::request::Parts;
-use hyper::Body;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use tokio::task::spawn_blocking;
 
 use proxmox_router::{ApiHandler, ApiMethod, ApiResponseFuture, RpcEnvironment};
 use proxmox_schema::*;
 use proxmox_sortable_macro::sortable;
 
-use pbs_api_types::{BACKUP_ARCHIVE_NAME_SCHEMA, CHUNK_DIGEST_SCHEMA};
+use pbs_api_types::{
+    ArchiveType, BACKUP_ARCHIVE_NAME_SCHEMA, BackupArchiveName, CHUNK_DIGEST_SCHEMA,
+};
+use pbs_datastore::DataBlob;
 use pbs_datastore::file_formats::{DataBlobHeader, EncryptedDataBlobHeader};
-use pbs_datastore::{DataBlob, DataStore};
 use pbs_tools::json::{required_integer_param, required_string_param};
 
 use super::environment::*;
 
 pub struct UploadChunk {
-    stream: Body,
-    store: Arc<DataStore>,
+    stream: BodyDataStream<Incoming>,
     digest: [u8; 32],
     size: u32,
     encoded_size: u32,
@@ -31,15 +34,13 @@ pub struct UploadChunk {
 
 impl UploadChunk {
     pub fn new(
-        stream: Body,
-        store: Arc<DataStore>,
+        stream: BodyDataStream<Incoming>,
         digest: [u8; 32],
         size: u32,
         encoded_size: u32,
     ) -> Self {
         Self {
             stream,
-            store,
             size,
             encoded_size,
             raw_data: Some(vec![]),
@@ -49,7 +50,7 @@ impl UploadChunk {
 }
 
 impl Future for UploadChunk {
-    type Output = Result<([u8; 32], u32, u32, bool), Error>;
+    type Output = Result<([u8; 32], u32, DataBlob), Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -73,7 +74,7 @@ impl Future for UploadChunk {
                             break format_err!("uploaded chunk has unexpected size.");
                         }
 
-                        let (is_duplicate, compressed_size) = match proxmox_lang::try_block! {
+                        let chunk = match proxmox_lang::try_block! {
                             let mut chunk = DataBlob::from_raw(raw_data)?;
 
                             proxmox_async::runtime::block_in_place(|| {
@@ -81,21 +82,14 @@ impl Future for UploadChunk {
 
                                 // always comput CRC at server side
                                 chunk.set_crc(chunk.compute_crc());
-
-                                this.store.insert_chunk(&chunk, &this.digest)
+                                Ok(chunk)
                             })
-
                         } {
                             Ok(res) => res,
                             Err(err) => break err,
                         };
 
-                        return Poll::Ready(Ok((
-                            this.digest,
-                            this.size,
-                            compressed_size as u32,
-                            is_duplicate,
-                        )));
+                        return Poll::Ready(Ok((this.digest, this.size, chunk)));
                     } else {
                         break format_err!("poll upload chunk stream failed - already finished.");
                     }
@@ -133,10 +127,9 @@ pub const API_METHOD_UPLOAD_FIXED_CHUNK: ApiMethod = ApiMethod::new(
                 "encoded-size",
                 false,
                 &IntegerSchema::new("Encoded chunk size.")
-                    .minimum((std::mem::size_of::<DataBlobHeader>() as isize) + 1)
+                    .minimum((std::mem::size_of::<DataBlobHeader>() as i64) + 1)
                     .maximum(
-                        1024 * 1024 * 16
-                            + (std::mem::size_of::<EncryptedDataBlobHeader>() as isize)
+                        1024 * 1024 * 16 + (std::mem::size_of::<EncryptedDataBlobHeader>() as i64)
                     )
                     .schema()
             ),
@@ -146,27 +139,21 @@ pub const API_METHOD_UPLOAD_FIXED_CHUNK: ApiMethod = ApiMethod::new(
 
 fn upload_fixed_chunk(
     _parts: Parts,
-    req_body: Body,
+    req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
 ) -> ApiResponseFuture {
     async move {
         let wid = required_integer_param(&param, "wid")? as usize;
-        let size = required_integer_param(&param, "size")? as u32;
-        let encoded_size = required_integer_param(&param, "encoded-size")? as u32;
-
-        let digest_str = required_string_param(&param, "digest")?;
-        let digest = <[u8; 32]>::from_hex(digest_str)?;
-
         let env: &BackupEnvironment = rpcenv.as_ref();
 
         let (digest, size, compressed_size, is_duplicate) =
-            UploadChunk::new(req_body, env.datastore.clone(), digest, size, encoded_size).await?;
+            upload_to_backend(req_body, param, env).await?;
 
         env.register_fixed_chunk(wid, digest, size, compressed_size, is_duplicate)?;
         let digest_str = hex::encode(digest);
-        env.debug(format!("upload_chunk done: {} bytes, {}", size, digest_str));
+        env.debug(format!("upload_chunk done: {size} bytes, {digest_str}"));
 
         let result = Ok(json!(digest_str));
 
@@ -202,10 +189,9 @@ pub const API_METHOD_UPLOAD_DYNAMIC_CHUNK: ApiMethod = ApiMethod::new(
                 "encoded-size",
                 false,
                 &IntegerSchema::new("Encoded chunk size.")
-                    .minimum((std::mem::size_of::<DataBlobHeader>() as isize) + 1)
+                    .minimum((std::mem::size_of::<DataBlobHeader>() as i64) + 1)
                     .maximum(
-                        1024 * 1024 * 16
-                            + (std::mem::size_of::<EncryptedDataBlobHeader>() as isize)
+                        1024 * 1024 * 16 + (std::mem::size_of::<EncryptedDataBlobHeader>() as i64)
                     )
                     .schema()
             ),
@@ -215,32 +201,54 @@ pub const API_METHOD_UPLOAD_DYNAMIC_CHUNK: ApiMethod = ApiMethod::new(
 
 fn upload_dynamic_chunk(
     _parts: Parts,
-    req_body: Body,
+    req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
 ) -> ApiResponseFuture {
     async move {
         let wid = required_integer_param(&param, "wid")? as usize;
-        let size = required_integer_param(&param, "size")? as u32;
-        let encoded_size = required_integer_param(&param, "encoded-size")? as u32;
-
-        let digest_str = required_string_param(&param, "digest")?;
-        let digest = <[u8; 32]>::from_hex(digest_str)?;
-
         let env: &BackupEnvironment = rpcenv.as_ref();
 
         let (digest, size, compressed_size, is_duplicate) =
-            UploadChunk::new(req_body, env.datastore.clone(), digest, size, encoded_size).await?;
+            upload_to_backend(req_body, param, env).await?;
 
         env.register_dynamic_chunk(wid, digest, size, compressed_size, is_duplicate)?;
         let digest_str = hex::encode(digest);
-        env.debug(format!("upload_chunk done: {} bytes, {}", size, digest_str));
+        env.debug(format!("upload_chunk done: {size} bytes, {digest_str}"));
 
         let result = Ok(json!(digest_str));
         Ok(env.format_response(result))
     }
     .boxed()
+}
+
+async fn upload_to_backend(
+    req_body: Incoming,
+    param: Value,
+    env: &BackupEnvironment,
+) -> Result<([u8; 32], u32, u32, bool), Error> {
+    let size = required_integer_param(&param, "size")? as u32;
+    let encoded_size = required_integer_param(&param, "encoded-size")? as u32;
+    let digest_str = required_string_param(&param, "digest")?;
+    let digest = <[u8; 32]>::from_hex(digest_str)?;
+
+    let (digest, size, chunk) =
+        UploadChunk::new(BodyDataStream::new(req_body), digest, size, encoded_size).await?;
+
+    let datastore = Arc::clone(&env.datastore);
+    let backend = env.backend.clone();
+
+    if env.no_cache {
+        let (is_duplicate, chunk_size) =
+            spawn_blocking(move || datastore.insert_chunk_no_cache(&chunk, &digest, &backend))
+                .await??;
+        return Ok((digest, size, chunk_size as u32, is_duplicate));
+    }
+
+    let (is_duplicate, chunk_size) =
+        spawn_blocking(move || datastore.insert_chunk(&chunk, &digest, &backend)).await??;
+    Ok((digest, size, chunk_size as u32, is_duplicate))
 }
 
 pub const API_METHOD_UPLOAD_SPEEDTEST: ApiMethod = ApiMethod::new(
@@ -250,13 +258,13 @@ pub const API_METHOD_UPLOAD_SPEEDTEST: ApiMethod = ApiMethod::new(
 
 fn upload_speedtest(
     _parts: Parts,
-    req_body: Body,
+    req_body: Incoming,
     _param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
 ) -> ApiResponseFuture {
     async move {
-        let result = req_body
+        let result = BodyDataStream::new(req_body)
             .map_err(Error::from)
             .try_fold(0, |size: usize, chunk| {
                 let sum = size + chunk.len();
@@ -267,10 +275,10 @@ fn upload_speedtest(
 
         match result {
             Ok(size) => {
-                println!("UPLOAD END {} bytes", size);
+                println!("UPLOAD END {size} bytes");
             }
             Err(err) => {
-                println!("Upload error: {}", err);
+                println!("Upload error: {err}");
             }
         }
         let env: &BackupEnvironment = rpcenv.as_ref();
@@ -290,10 +298,9 @@ pub const API_METHOD_UPLOAD_BLOB: ApiMethod = ApiMethod::new(
                 "encoded-size",
                 false,
                 &IntegerSchema::new("Encoded blob size.")
-                    .minimum(std::mem::size_of::<DataBlobHeader>() as isize)
+                    .minimum(std::mem::size_of::<DataBlobHeader>() as i64)
                     .maximum(
-                        1024 * 1024 * 16
-                            + (std::mem::size_of::<EncryptedDataBlobHeader>() as isize)
+                        1024 * 1024 * 16 + (std::mem::size_of::<EncryptedDataBlobHeader>() as i64)
                     )
                     .schema()
             )
@@ -303,28 +310,23 @@ pub const API_METHOD_UPLOAD_BLOB: ApiMethod = ApiMethod::new(
 
 fn upload_blob(
     _parts: Parts,
-    req_body: Body,
+    req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
 ) -> ApiResponseFuture {
     async move {
-        let file_name = required_string_param(&param, "file-name")?.to_owned();
+        let file_name = required_string_param(&param, "file-name")?;
+        let archive_name = BackupArchiveName::try_from_strict(file_name)?;
         let encoded_size = required_integer_param(&param, "encoded-size")? as usize;
 
         let env: &BackupEnvironment = rpcenv.as_ref();
 
-        if !file_name.ends_with(".blob") {
+        if archive_name.archive_type() != ArchiveType::Blob {
             bail!("wrong blob file extension: '{}'", file_name);
         }
 
-        let data = req_body
-            .map_err(Error::from)
-            .try_fold(Vec::new(), |mut acc, chunk| {
-                acc.extend_from_slice(&chunk);
-                future::ok::<_, Error>(acc)
-            })
-            .await?;
+        let data = req_body.collect().await.map_err(Error::from)?.to_bytes();
 
         if encoded_size != data.len() {
             bail!(
@@ -334,7 +336,7 @@ fn upload_blob(
             );
         }
 
-        env.add_blob(&file_name, data)?;
+        env.add_blob(&archive_name, data.to_vec())?;
 
         Ok(env.format_response(Ok(Value::Null)))
     }

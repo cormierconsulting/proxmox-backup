@@ -1,5 +1,7 @@
 //! The Proxmox Backup Server API
 
+use std::future::Future;
+
 use proxmox_sortable_macro::sortable;
 
 pub mod access;
@@ -10,13 +12,14 @@ pub mod helpers;
 pub mod node;
 pub mod ping;
 pub mod pull;
+pub mod push;
 pub mod reader;
 pub mod status;
 pub mod tape;
 pub mod types;
 pub mod version;
 
-use proxmox_router::{list_subdirs_api_method, Router, SubdirMap};
+use proxmox_router::{Router, SubdirMap, list_subdirs_api_method};
 
 #[sortable]
 const SUBDIRS: SubdirMap = &sorted!([
@@ -27,6 +30,7 @@ const SUBDIRS: SubdirMap = &sorted!([
     ("nodes", &node::ROUTER),
     ("ping", &ping::ROUTER),
     ("pull", &pull::ROUTER),
+    ("push", &push::ROUTER),
     ("reader", &reader::ROUTER),
     ("status", &status::ROUTER),
     ("tape", &tape::ROUTER),
@@ -36,3 +40,21 @@ const SUBDIRS: SubdirMap = &sorted!([
 pub const ROUTER: Router = Router::new()
     .get(&list_subdirs_api_method!(SUBDIRS))
     .subdirs(SUBDIRS);
+
+#[derive(Clone)]
+struct ExecInheritLogContext;
+
+impl<Fut> hyper::rt::Executor<Fut> for ExecInheritLogContext
+where
+    Fut: Future + Send + 'static,
+    Fut::Output: Send,
+{
+    fn execute(&self, fut: Fut) {
+        use proxmox_log::LogContext;
+
+        match LogContext::current() {
+            None => tokio::spawn(fut),
+            Some(context) => tokio::spawn(context.scope(fut)),
+        };
+    }
+}

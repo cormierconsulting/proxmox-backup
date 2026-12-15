@@ -5,7 +5,7 @@ use anyhow::Error;
 use pbs_client::pxar::*;
 
 fn run_test(dir_name: &str) -> Result<(), Error> {
-    println!("run pxar test {}", dir_name);
+    println!("run pxar test {dir_name}");
 
     Command::new("casync")
         .arg("make")
@@ -19,7 +19,7 @@ fn run_test(dir_name: &str) -> Result<(), Error> {
         .write(true)
         .truncate(true)
         .open("test-proxmox.catar")?;
-    let writer = pxar::encoder::sync::StandardWriter::new(writer);
+    let writer = pxar::PxarVariant::Unified(pxar::encoder::sync::StandardWriter::new(writer));
 
     let dir = nix::dir::Dir::open(
         dir_name,
@@ -35,11 +35,12 @@ fn run_test(dir_name: &str) -> Result<(), Error> {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(create_archive(
         dir,
-        writer,
+        PxarWriters::new(writer, None),
         Flags::DEFAULT,
         |_| Ok(()),
-        None,
         options,
+        None,
+        None,
     ))?;
 
     Command::new("cmp")
@@ -70,7 +71,7 @@ fn run_all_tests() -> Result<(), Error> {
 #[ignore]
 fn catar_simple() {
     if let Err(err) = run_all_tests() {
-        eprintln!("Error: {}", err);
+        eprintln!("Error: {err}");
         std::process::exit(1);
     }
 }

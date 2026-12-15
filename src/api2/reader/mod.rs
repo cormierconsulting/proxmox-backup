@@ -1,34 +1,38 @@
 //! Backup reader/restore protocol (HTTP2 upgrade)
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Context, Error, bail, format_err};
 use futures::*;
 use hex::FromHex;
-use hyper::header::{self, HeaderValue, CONNECTION, UPGRADE};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::header::{self, CONNECTION, HeaderValue, UPGRADE};
 use hyper::http::request::Parts;
-use hyper::{Body, Request, Response, StatusCode};
+use hyper::{Request, Response, StatusCode};
+use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::Value;
 
+use proxmox_http::Body;
+use proxmox_rest_server::{H2Service, WorkerTask};
 use proxmox_router::{
-    http_err, list_subdirs_api_method, ApiHandler, ApiMethod, ApiResponseFuture, Permission,
-    Router, RpcEnvironment, SubdirMap,
+    ApiHandler, ApiMethod, ApiResponseFuture, Permission, Router, RpcEnvironment, SubdirMap,
+    http_err, list_subdirs_api_method,
 };
 use proxmox_schema::{BooleanSchema, ObjectSchema};
 use proxmox_sortable_macro::sortable;
 
 use pbs_api_types::{
-    Authid, Operation, BACKUP_ARCHIVE_NAME_SCHEMA, BACKUP_ID_SCHEMA, BACKUP_NAMESPACE_SCHEMA,
-    BACKUP_TIME_SCHEMA, BACKUP_TYPE_SCHEMA, CHUNK_DIGEST_SCHEMA, DATASTORE_SCHEMA,
+    ArchiveType, Authid, BACKUP_ARCHIVE_NAME_SCHEMA, BACKUP_ID_SCHEMA, BACKUP_NAMESPACE_SCHEMA,
+    BACKUP_TIME_SCHEMA, BACKUP_TYPE_SCHEMA, CHUNK_DIGEST_SCHEMA, DATASTORE_SCHEMA, Operation,
     PRIV_DATASTORE_BACKUP, PRIV_DATASTORE_READ,
 };
 use pbs_config::CachedUserInfo;
 use pbs_datastore::index::IndexFile;
-use pbs_datastore::manifest::{archive_type, ArchiveType};
-use pbs_datastore::{DataStore, PROXMOX_BACKUP_READER_PROTOCOL_ID_V1};
+use pbs_datastore::{DataStore, DatastoreBackend, PROXMOX_BACKUP_READER_PROTOCOL_ID_V1};
 use pbs_tools::json::required_string_param;
-use proxmox_rest_server::{H2Service, WorkerTask};
-use proxmox_sys::fs::lock_dir_noblock_shared;
+use proxmox_s3_client::S3Client;
 
+use crate::api2::ExecInheritLogContext;
 use crate::api2::backup::optional_ns_param;
 use crate::api2::helpers;
 
@@ -68,7 +72,7 @@ pub const API_METHOD_UPGRADE_BACKUP: ApiMethod = ApiMethod::new(
 
 fn upgrade_to_backup_reader_protocol(
     parts: Parts,
-    req_body: Body,
+    req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
@@ -92,7 +96,8 @@ fn upgrade_to_backup_reader_protocol(
             bail!("no permissions on /{}", acl_path.join("/"));
         }
 
-        let datastore = DataStore::lookup_datastore(&store, Some(Operation::Read))?;
+        let lookup = crate::tools::lookup_with(&store, Operation::Read);
+        let datastore = DataStore::lookup_datastore(lookup)?;
 
         let backup_dir = pbs_api_types::BackupDir::deserialize(&param)?;
 
@@ -106,7 +111,7 @@ fn upgrade_to_backup_reader_protocol(
             bail!("invalid protocol name");
         }
 
-        if parts.version >= http::version::Version::HTTP_2 {
+        if parts.version >= hyper::http::version::Version::HTTP_2 {
             bail!(
                 "unexpected http version '{:?}' (expected version < 2)",
                 parts.version
@@ -126,14 +131,12 @@ fn upgrade_to_backup_reader_protocol(
         }
 
         if !backup_dir.full_path().exists() {
-            bail!("snapshot {} does not exist.", backup_dir.dir());
+            bail!("snapshot {:?} does not exist.", backup_dir.relative_path());
         }
 
-        let _guard = lock_dir_noblock_shared(
-            &backup_dir.full_path(),
-            "snapshot",
-            "locked by another operation",
-        )?;
+        let _guard = backup_dir
+            .lock_shared()
+            .with_context(|| format!("while reading snapshot {:?}", backup_dir.relative_path()))?;
 
         let path = datastore.base_path();
 
@@ -162,13 +165,12 @@ fn upgrade_to_backup_reader_protocol(
                     worker.clone(),
                     datastore,
                     backup_dir,
-                );
+                )?;
 
                 env.debug = debug;
 
                 env.log(format!(
-                    "starting new backup reader datastore '{}': {:?}",
-                    store, path
+                    "starting new backup reader datastore '{store}': {path:?}"
                 ));
 
                 let service =
@@ -183,15 +185,14 @@ fn upgrade_to_backup_reader_protocol(
                     let conn = hyper::upgrade::on(Request::from_parts(parts, req_body)).await?;
                     env2.debug("protocol upgrade done");
 
-                    let mut http = hyper::server::conn::Http::new();
-                    http.http2_only(true);
+                    let mut http = hyper::server::conn::http2::Builder::new(ExecInheritLogContext);
                     // increase window size: todo - find optiomal size
                     let window_size = 32 * 1024 * 1024; // max = (1 << 31) - 2
-                    http.http2_initial_stream_window_size(window_size);
-                    http.http2_initial_connection_window_size(window_size);
-                    http.http2_max_frame_size(4 * 1024 * 1024);
+                    http.initial_stream_window_size(window_size);
+                    http.initial_connection_window_size(window_size);
+                    http.max_frame_size(4 * 1024 * 1024);
 
-                    http.serve_connection(conn, service)
+                    http.serve_connection(conn, TowerToHyperService::new(service))
                         .map_err(Error::from)
                         .await
                 };
@@ -245,7 +246,7 @@ pub const API_METHOD_DOWNLOAD_FILE: ApiMethod = ApiMethod::new(
 
 fn download_file(
     _parts: Parts,
-    _req_body: Body,
+    _req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
@@ -261,7 +262,7 @@ fn download_file(
 
         env.log(format!("download {:?}", path.clone()));
 
-        let index: Option<Box<dyn IndexFile + Send>> = match archive_type(&file_name)? {
+        let index: Option<Box<dyn IndexFile + Send>> = match ArchiveType::from_path(&file_name)? {
             ArchiveType::FixedIndex => {
                 let index = env.datastore.open_fixed_reader(&path)?;
                 Some(Box::new(index))
@@ -274,10 +275,7 @@ fn download_file(
         };
 
         if let Some(index) = index {
-            env.log(format!(
-                "register chunks in '{}' as downloadable.",
-                file_name
-            ));
+            env.log(format!("register chunks in '{file_name}' as downloadable."));
 
             for pos in 0..index.index_count() {
                 let info = index.chunk_info(pos).unwrap();
@@ -301,7 +299,7 @@ pub const API_METHOD_DOWNLOAD_CHUNK: ApiMethod = ApiMethod::new(
 
 fn download_chunk(
     _parts: Parts,
-    _req_body: Body,
+    _req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
@@ -314,8 +312,7 @@ fn download_chunk(
 
         if !env.check_chunk_access(digest) {
             env.log(format!(
-                "attempted to download chunk {} which is not in registered chunk list",
-                digest_str
+                "attempted to download chunk {digest_str} which is not in registered chunk list"
             ));
             return Err(http_err!(
                 UNAUTHORIZED,
@@ -324,17 +321,23 @@ fn download_chunk(
             ));
         }
 
-        let (path, _) = env.datastore.chunk_path(&digest);
-        let path2 = path.clone();
-
-        env.debug(format!("download chunk {:?}", path));
-
-        let data =
-            proxmox_async::runtime::block_in_place(|| std::fs::read(path)).map_err(move |err| {
-                http_err!(BAD_REQUEST, "reading file {:?} failed: {}", path2, err)
-            })?;
-
-        let body = Body::from(data);
+        let body = match &env.backend {
+            DatastoreBackend::Filesystem => load_from_filesystem(env, &digest)?,
+            DatastoreBackend::S3(s3_client) => match env.datastore.cache() {
+                None => fetch_from_object_store(s3_client, &digest).await?,
+                Some(cache) => {
+                    let chunk =
+                        cache
+                            .access(&digest, s3_client.clone())
+                            .await?
+                            .ok_or(format_err!(
+                                "unable to access chunk with digest {}",
+                                hex::encode(digest)
+                            ))?;
+                    Body::from(chunk.raw_data().to_owned())
+                }
+            },
+        };
 
         // fixme: set other headers ?
         Ok(Response::builder()
@@ -346,10 +349,30 @@ fn download_chunk(
     .boxed()
 }
 
+async fn fetch_from_object_store(s3_client: &S3Client, digest: &[u8; 32]) -> Result<Body, Error> {
+    let object_key = pbs_datastore::s3::object_key_from_digest(digest)?;
+    if let Some(response) = s3_client.get_object(object_key).await? {
+        let data = response.content.collect().await?.to_bytes();
+        return Ok(Body::from(data));
+    }
+    bail!("cannot find chunk with digest {}", hex::encode(digest));
+}
+
+fn load_from_filesystem(env: &ReaderEnvironment, digest: &[u8; 32]) -> Result<Body, Error> {
+    let (path, _) = env.datastore.chunk_path(digest);
+    let path2 = path.clone();
+
+    env.debug(format!("download chunk {path:?}"));
+
+    let data = proxmox_async::runtime::block_in_place(|| std::fs::read(path))
+        .map_err(move |err| http_err!(BAD_REQUEST, "reading file {path2:?} failed: {err}"))?;
+    Ok(Body::from(data))
+}
+
 /* this is too slow
 fn download_chunk_old(
     _parts: Parts,
-    _req_body: Body,
+    _req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
@@ -394,7 +417,7 @@ pub const API_METHOD_SPEEDTEST: ApiMethod = ApiMethod::new(
 
 fn speedtest(
     _parts: Parts,
-    _req_body: Body,
+    _req_body: Incoming,
     _param: Value,
     _info: &ApiMethod,
     _rpcenv: Box<dyn RpcEnvironment>,

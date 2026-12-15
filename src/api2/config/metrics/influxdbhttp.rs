@@ -1,5 +1,4 @@
-use anyhow::{bail, format_err, Error};
-use hex::FromHex;
+use anyhow::{Error, bail, format_err};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -82,7 +81,7 @@ pub async fn create_influxdb_http_server(config: InfluxDbHttp) -> Result<(), Err
 
     let (mut metrics, _digest) = metrics::config()?;
 
-    if metrics.sections.get(&config.name).is_some() {
+    if metrics.sections.contains_key(&config.name) {
         bail!("metric server '{}' already exists.", config.name);
     }
 
@@ -122,10 +121,7 @@ pub fn delete_influxdb_http_server(
 
     let (mut metrics, expected_digest) = metrics::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     if metrics.sections.remove(&name).is_none() {
         bail!("name '{}' does not exist.", name);
@@ -227,10 +223,7 @@ pub async fn update_influxdb_http_server(
 
     let (mut metrics, expected_digest) = metrics::config()?;
 
-    if let Some(ref digest) = digest {
-        let digest = <[u8; 32]>::from_hex(digest)?;
-        crate::tools::detect_modified_configuration_file(&digest, &expected_digest)?;
-    }
+    pbs_config::detect_modified_configuration_file(digest, &expected_digest)?;
 
     let mut config: InfluxDbHttp = metrics.lookup("influxdb-http", &name)?;
 

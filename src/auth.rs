@@ -6,14 +6,14 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use futures::Future;
 use once_cell::sync::{Lazy, OnceCell};
 use pbs_config::open_backup_lockfile;
 use proxmox_router::http_bail;
 use serde_json::json;
 
-use proxmox_auth_api::api::{Authenticator, LockedTfaConfig};
+use proxmox_auth_api::api::{AuthContext, Authenticator, LockedTfaConfig};
 use proxmox_auth_api::ticket::{Empty, Ticket};
 use proxmox_auth_api::types::Authid;
 use proxmox_auth_api::{HMACKey, Keyring};
@@ -377,6 +377,14 @@ pub fn setup_auth_context(use_private_key: bool) {
     proxmox_auth_api::set_auth_context(AUTH_CONTEXT.get().unwrap());
 }
 
+pub fn get_auth_cookie_name() -> String {
+    AUTH_CONTEXT
+        .get()
+        .expect("auth context needs to be set before accessing the auth cookie name")
+        .prefixed_auth_cookie_name()
+        .to_string()
+}
+
 pub(crate) fn private_auth_keyring() -> &'static Keyring {
     &PRIVATE_KEYRING
 }
@@ -415,7 +423,7 @@ impl proxmox_auth_api::api::AuthContext for PbsAuthContext {
         "PBSAuthCookie"
     }
 
-    /// Check if a userid is enabled and return a [`UserInformation`] handle.
+    /// Check if a userid is enabled and return a [`proxmox_router::UserInformation`] handle.
     fn auth_id_is_active(&self, auth_id: &Authid) -> Result<bool, Error> {
         Ok(pbs_config::CachedUserInfo::new()?.is_active_auth_id(auth_id))
     }
@@ -441,7 +449,7 @@ impl proxmox_auth_api::api::AuthContext for PbsAuthContext {
     /// Check path based tickets. (Used for terminal tickets).
     fn check_path_ticket(
         &self,
-        userid: &Userid,
+        auth_id: &Authid,
         password: &str,
         path: String,
         privs: String,
@@ -455,11 +463,10 @@ impl proxmox_auth_api::api::AuthContext for PbsAuthContext {
             ticket.verify(
                 self.keyring,
                 TERM_PREFIX,
-                Some(&crate::tools::ticket::term_aad(userid, &path, port)),
+                Some(&crate::tools::ticket::term_aad(auth_id, &path, port)),
             )
         }) {
             let user_info = pbs_config::CachedUserInfo::new()?;
-            let auth_id = Authid::from(userid.clone());
             for (name, privilege) in pbs_api_types::PRIVILEGES {
                 if *name == privs {
                     let mut path_vec = Vec::new();
@@ -468,7 +475,7 @@ impl proxmox_auth_api::api::AuthContext for PbsAuthContext {
                             path_vec.push(part);
                         }
                     }
-                    user_info.check_privs(&auth_id, &path_vec, *privilege, false)?;
+                    user_info.check_privs(auth_id, &path_vec, *privilege, false)?;
                     return Ok(Some(true));
                 }
             }

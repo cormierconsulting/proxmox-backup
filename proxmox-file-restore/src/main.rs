@@ -3,38 +3,39 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use futures::StreamExt;
-use serde_json::{json, Value};
+use pbs_api_types::{BackupArchiveName, CATALOG_NAME};
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
 use proxmox_compression::zstd::ZstdEncoder;
 use proxmox_router::cli::{
-    complete_file_name, default_table_format_options, format_and_print_result_full,
-    get_output_format, init_cli_logger, run_cli_command, CliCommand, CliCommandMap, CliEnvironment,
-    ColumnConfig, OUTPUT_FORMAT,
+    CliCommand, CliCommandMap, CliEnvironment, ColumnConfig, OUTPUT_FORMAT, complete_file_name,
+    default_table_format_options, format_and_print_result_full, get_output_format, run_cli_command,
 };
-use proxmox_router::{http_err, HttpError};
+use proxmox_router::{HttpError, http_err};
 use proxmox_schema::api;
-use proxmox_sys::fs::{create_path, CreateOptions};
+use proxmox_sys::fs::{CreateOptions, create_path};
 use pxar::accessor::aio::Accessor;
 use pxar::decoder::aio::Decoder;
 
-use pbs_api_types::{file_restore::FileRestoreFormat, BackupDir, BackupNamespace, CryptMode};
+use pbs_api_types::{BackupDir, BackupNamespace, CryptMode, file_restore::FileRestoreFormat};
+use pbs_client::pxar::tools::get_remote_pxar_reader;
 use pbs_client::pxar::{create_tar, create_zip, extract_sub_dir, extract_sub_dir_seq};
 use pbs_client::tools::{
     complete_group_or_snapshot, complete_repository, connect, extract_repository_from_value,
+    has_pxar_filename_extension,
     key_source::{
-        crypto_parameters_keep_fd, format_key_source, get_encryption_key_password, KEYFD_SCHEMA,
-        KEYFILE_SCHEMA,
+        IGNORE_MISSING_SIGNATURE_SCHEMA, KEYFD_SCHEMA, KEYFILE_SCHEMA, crypto_parameters_keep_fd,
+        format_key_source, get_encryption_key_password,
     },
-    REPO_URL_SCHEMA,
+    optional_ns_param,
 };
-use pbs_client::{BackupReader, BackupRepository, RemoteChunkReader};
+use pbs_client::{BackupReader, BackupRepository, BackupTargetArgs, RemoteChunkReader};
 use pbs_datastore::catalog::{ArchiveEntry, CatalogReader, DirEntryAttribute};
-use pbs_datastore::dynamic_index::{BufferedDynamicReader, LocalDynamicReadAt};
+use pbs_datastore::dynamic_index::BufferedDynamicReader;
 use pbs_datastore::index::IndexFile;
-use pbs_datastore::CATALOG_NAME;
 use pbs_key_config::decrypt_key;
 use pbs_tools::crypt_config::CryptConfig;
 
@@ -54,7 +55,7 @@ enum ExtractPath {
 
 fn parse_path(path: String, base64: bool) -> Result<ExtractPath, Error> {
     let mut bytes = if base64 {
-        base64::decode(&path)
+        proxmox_base64::decode(&path)
             .map_err(|err| format_err!("Failed base64-decoding path '{path}' - {err}"))?
     } else {
         path.into_bytes()
@@ -75,7 +76,7 @@ fn parse_path(path: String, base64: bool) -> Result<ExtractPath, Error> {
         (file, path)
     };
 
-    if file.ends_with(".pxar.didx") {
+    if has_pxar_filename_extension(&file, true) {
         Ok(ExtractPath::Pxar(file, path))
     } else if file.ends_with(".img.fidx") {
         Ok(ExtractPath::VM(file, path))
@@ -104,6 +105,7 @@ async fn list_files(
     crypt_config: Option<Arc<CryptConfig>>,
     keyfile: Option<String>,
     driver: Option<BlockDriverType>,
+    ignore_missing_signature: bool,
 ) -> Result<Vec<ArchiveEntry>, Error> {
     let client = connect(&repo)?;
     let client = BackupReader::start(
@@ -116,20 +118,26 @@ async fn list_files(
     )
     .await?;
 
-    let (manifest, _) = client.download_manifest().await?;
+    let (manifest, _) = client.download_manifest(ignore_missing_signature).await?;
     manifest.check_fingerprint(crypt_config.as_ref().map(Arc::as_ref))?;
 
     match path {
         ExtractPath::ListArchives => {
             let mut entries = vec![];
             for file in manifest.files() {
-                if !file.filename.ends_with(".pxar.didx") && !file.filename.ends_with(".img.fidx") {
+                if !file.filename.ends_with(".pxar.didx")
+                    && !file.filename.ends_with(".mpxar.didx")
+                    && !file.filename.ends_with(".img.fidx")
+                {
                     continue;
                 }
                 let path = format!("/{}", file.filename);
-                let attr = if file.filename.ends_with(".pxar.didx") {
+                let attr = if file.filename.has_pxar_filename_extension() {
                     // a pxar file is a file archive, so it's root is also a directory root
-                    Some(&DirEntryAttribute::Directory { start: 0 })
+                    Some(&DirEntryAttribute::Directory {
+                        start: 0,
+                        reader_bounds: 0..0,
+                    })
                 } else {
                     None
                 };
@@ -143,24 +151,53 @@ async fn list_files(
             Ok(entries)
         }
         ExtractPath::Pxar(file, mut path) => {
-            let index = client
-                .download_dynamic_index(&manifest, CATALOG_NAME)
+            if let Ok(file_info) = manifest.lookup_file_info(&CATALOG_NAME) {
+                let index = client
+                    .download_dynamic_index(&manifest, &CATALOG_NAME)
+                    .await?;
+                let most_used = index.find_most_used_chunks(8);
+                let chunk_reader = RemoteChunkReader::new(
+                    client.clone(),
+                    crypt_config,
+                    file_info.chunk_crypt_mode(),
+                    most_used,
+                );
+                let reader = BufferedDynamicReader::new(index, chunk_reader);
+                let mut catalog_reader = CatalogReader::new(reader);
+
+                let mut fullpath = file.into_bytes();
+                fullpath.append(&mut path);
+
+                catalog_reader.list_dir_contents(&fullpath)
+            } else {
+                if path.is_empty() {
+                    path = vec![b'/'];
+                }
+
+                let file: BackupArchiveName = file.as_str().try_into()?;
+                let (archive_name, _payload_archive_name) =
+                    pbs_client::tools::get_pxar_archive_names(&file, &manifest)?;
+
+                let (reader, archive_size) = get_remote_pxar_reader(
+                    &archive_name,
+                    client.clone(),
+                    &manifest,
+                    crypt_config.clone(),
+                )
                 .await?;
-            let most_used = index.find_most_used_chunks(8);
-            let file_info = manifest.lookup_file_info(CATALOG_NAME)?;
-            let chunk_reader = RemoteChunkReader::new(
-                client.clone(),
-                crypt_config,
-                file_info.chunk_crypt_mode(),
-                most_used,
-            );
-            let reader = BufferedDynamicReader::new(index, chunk_reader);
-            let mut catalog_reader = CatalogReader::new(reader);
 
-            let mut fullpath = file.into_bytes();
-            fullpath.append(&mut path);
+                // only care about the metadata, don't attach a payload reader
+                let reader = pxar::PxarVariant::Unified(reader);
+                let accessor = Accessor::new(reader, archive_size).await?;
+                let path = OsStr::from_bytes(&path);
 
-            catalog_reader.list_dir_contents(&fullpath)
+                pbs_client::pxar::tools::pxar_metadata_catalog_lookup(
+                    accessor,
+                    path,
+                    Some(archive_name.as_ref()),
+                )
+                .await
+            }
         }
         ExtractPath::VM(file, path) => {
             let details = SnapRestoreDetails {
@@ -178,13 +215,9 @@ async fn list_files(
 #[api(
     input: {
         properties: {
-            repository: {
-                schema: REPO_URL_SCHEMA,
-                optional: true,
-            },
-            ns: {
-                type: BackupNamespace,
-                optional: true,
+            repo: {
+                type: BackupTargetArgs,
+                flatten: true,
             },
             snapshot: {
                 type: String,
@@ -210,6 +243,10 @@ async fn list_files(
             },
             "crypt-mode": {
                 type: CryptMode,
+                optional: true,
+            },
+            "ignore-missing-signature": {
+                schema: IGNORE_MISSING_SIGNATURE_SCHEMA,
                 optional: true,
             },
             "driver": {
@@ -238,7 +275,6 @@ async fn list_files(
 )]
 /// List a directory from a backup snapshot.
 async fn list(
-    ns: Option<BackupNamespace>,
     snapshot: String,
     path: String,
     base64: bool,
@@ -246,7 +282,7 @@ async fn list(
     param: Value,
 ) -> Result<(), Error> {
     let repo = extract_repository_from_value(&param)?;
-    let ns = ns.unwrap_or_default();
+    let ns = optional_ns_param(&param)?;
     let snapshot: BackupDir = snapshot.parse()?;
     let path = parse_path(path, base64)?;
 
@@ -256,9 +292,8 @@ async fn list(
         None => None,
         Some(ref key) => {
             let (key, _, _) =
-                decrypt_key(&key.key, &get_encryption_key_password).map_err(|err| {
+                decrypt_key(&key.key, &get_encryption_key_password).inspect_err(|_err| {
                     log::error!("{}", format_key_source(&key.source, "encryption"));
-                    err
                 })?;
             Some(Arc::new(CryptConfig::new(key)?))
         }
@@ -269,10 +304,21 @@ async fn list(
         None => None,
     };
 
+    let ignore_missing_signature = param["ignore-missing-signature"].as_bool().unwrap_or(false);
+
     let result = if let Some(timeout) = timeout {
         match tokio::time::timeout(
             std::time::Duration::from_secs(timeout),
-            list_files(repo, ns, snapshot, path, crypt_config, keyfile, driver),
+            list_files(
+                repo,
+                ns,
+                snapshot,
+                path,
+                crypt_config,
+                keyfile,
+                driver,
+                ignore_missing_signature,
+            ),
         )
         .await
         {
@@ -280,7 +326,17 @@ async fn list(
             Err(_) => Err(http_err!(SERVICE_UNAVAILABLE, "list not finished in time")),
         }
     } else {
-        list_files(repo, ns, snapshot, path, crypt_config, keyfile, driver).await
+        list_files(
+            repo,
+            ns,
+            snapshot,
+            path,
+            crypt_config,
+            keyfile,
+            driver,
+            ignore_missing_signature,
+        )
+        .await
     };
 
     let output_format = get_output_format(&param);
@@ -328,13 +384,9 @@ async fn list(
 #[api(
     input: {
         properties: {
-            repository: {
-                schema: REPO_URL_SCHEMA,
-                optional: true,
-            },
-            ns: {
-                type: BackupNamespace,
-                optional: true,
+            repo: {
+                type: BackupTargetArgs,
+                flatten: true,
             },
             snapshot: {
                 type: String,
@@ -377,6 +429,10 @@ async fn list(
                 type: CryptMode,
                 optional: true,
             },
+            "ignore-missing-signature": {
+                schema: IGNORE_MISSING_SIGNATURE_SCHEMA,
+                optional: true,
+            },
             verbose: {
                 type: Boolean,
                 description: "Print verbose information",
@@ -393,7 +449,6 @@ async fn list(
 /// Restore files from a backup snapshot.
 #[allow(clippy::too_many_arguments)]
 async fn extract(
-    ns: Option<BackupNamespace>,
     snapshot: String,
     path: String,
     base64: bool,
@@ -403,7 +458,7 @@ async fn extract(
     param: Value,
 ) -> Result<(), Error> {
     let repo = extract_repository_from_value(&param)?;
-    let namespace = ns.unwrap_or_default();
+    let namespace = optional_ns_param(&param)?;
     let snapshot: BackupDir = snapshot.parse()?;
     let orig_path = path;
     let path = parse_path(orig_path.clone(), base64)?;
@@ -420,13 +475,14 @@ async fn extract(
         None => None,
         Some(ref key) => {
             let (key, _, _) =
-                decrypt_key(&key.key, &get_encryption_key_password).map_err(|err| {
+                decrypt_key(&key.key, &get_encryption_key_password).inspect_err(|_err| {
                     log::error!("{}", format_key_source(&key.source, "encryption"));
-                    err
                 })?;
             Some(Arc::new(CryptConfig::new(key)?))
         }
     };
+
+    let ignore_missing_signature = param["ignore-missing-signature"].as_bool().unwrap_or(false);
 
     let client = connect(&repo)?;
     let client = BackupReader::start(
@@ -438,27 +494,34 @@ async fn extract(
         true,
     )
     .await?;
-    let (manifest, _) = client.download_manifest().await?;
+    let (manifest, _) = client.download_manifest(ignore_missing_signature).await?;
 
     match path {
         ExtractPath::Pxar(archive_name, path) => {
-            let file_info = manifest.lookup_file_info(&archive_name)?;
-            let index = client
-                .download_dynamic_index(&manifest, &archive_name)
-                .await?;
-            let most_used = index.find_most_used_chunks(8);
-            let chunk_reader = RemoteChunkReader::new(
+            let archive_name: BackupArchiveName = archive_name.as_str().try_into()?;
+            let (archive_name, payload_archive_name) =
+                pbs_client::tools::get_pxar_archive_names(&archive_name, &manifest)?;
+            let (reader, archive_size) = get_remote_pxar_reader(
+                &archive_name,
                 client.clone(),
-                crypt_config,
-                file_info.chunk_crypt_mode(),
-                most_used,
-            );
-            let reader = BufferedDynamicReader::new(index, chunk_reader);
+                &manifest,
+                crypt_config.clone(),
+            )
+            .await?;
 
-            let archive_size = reader.archive_size();
-            let reader = LocalDynamicReadAt::new(reader);
+            let reader = if let Some(payload_archive_name) = payload_archive_name {
+                let (payload_reader, payload_size) =
+                    get_remote_pxar_reader(&payload_archive_name, client, &manifest, crypt_config)
+                        .await?;
+                pxar::PxarVariant::Split(reader, (payload_reader, payload_size))
+            } else {
+                pxar::PxarVariant::Unified(reader)
+            };
             let decoder = Accessor::new(reader, archive_size).await?;
-            extract_to_target(decoder, &path, target, format, zstd).await?;
+
+            extract_to_target(decoder, &path, target, format, zstd)
+                .await
+                .map_err(|err| format_err!("error extracting archive - {err:#}"))?;
         }
         ExtractPath::VM(file, path) => {
             let details = SnapRestoreDetails {
@@ -483,7 +546,7 @@ async fn extract(
                     false,
                 )
                 .await?;
-                let decoder = Decoder::from_tokio(reader).await?;
+                let decoder = Decoder::from_tokio(pxar::PxarVariant::Unified(reader)).await?;
                 extract_sub_dir_seq(&target, decoder).await?;
 
                 // we extracted a .pxarexclude-cli file auto-generated by the VM when encoding the
@@ -586,10 +649,14 @@ where
 
 fn main() {
     let loglevel = match qemu_helper::debug_mode() {
-        true => "debug",
-        false => "info",
+        true => proxmox_log::LevelFilter::DEBUG,
+        false => proxmox_log::LevelFilter::INFO,
     };
-    init_cli_logger("PBS_LOG", loglevel);
+
+    proxmox_log::Logger::from_env("PBS_LOG", loglevel)
+        .stderr()
+        .init()
+        .expect("failed to initiate logger");
 
     let list_cmd_def = CliCommand::new(&API_METHOD_LIST)
         .arg_param(&["snapshot", "path"])
@@ -623,7 +690,7 @@ fn main() {
 
 /// Returns a runtime dir owned by the current user.
 /// Note that XDG_RUNTIME_DIR is not always available, especially for non-login users like
-/// "www-data", so we use a custom one in /run/proxmox-backup/<uid> instead.
+/// "www-data", so we use a custom one in `/run/proxmox-backup/<uid>` instead.
 pub fn get_user_run_dir() -> Result<std::path::PathBuf, Error> {
     let uid = nix::unistd::Uid::current();
     let mut path: std::path::PathBuf = pbs_buildcfg::PROXMOX_BACKUP_RUN_DIR.into();

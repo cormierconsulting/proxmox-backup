@@ -3,19 +3,18 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use anyhow::{bail, format_err, Error};
-use nix::fcntl::{fcntl, FcntlArg, OFlag};
+use anyhow::{Error, bail, format_err};
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
 
 use proxmox_sys::error::SysResult;
 use proxmox_sys::fs::scan_subdir;
 
 use pbs_api_types::{DeviceKind, OptionalDeviceIdentification, TapeDeviceInfo};
 
-lazy_static::lazy_static! {
-    static ref SCSI_GENERIC_NAME_REGEX: regex::Regex =
-        regex::Regex::new(r"^sg\d+$").unwrap();
-}
+static SCSI_GENERIC_NAME_REGEX: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^sg\d+$").unwrap());
 
 /// List linux tape changer devices
 pub fn linux_tape_changer_list() -> Vec<TapeDeviceInfo> {
@@ -79,13 +78,8 @@ pub fn linux_tape_changer_list() -> Vec<TapeDeviceInfo> {
         let serial = match device
             .property_value("ID_SCSI_SERIAL")
             .map(std::ffi::OsString::from)
-            .and_then(|s| {
-                if let Ok(s) = s.into_string() {
-                    Some(s)
-                } else {
-                    None
-                }
-            }) {
+            .and_then(|s| s.into_string().ok())
+        {
             None => continue,
             Some(serial) => serial,
         };
@@ -93,28 +87,16 @@ pub fn linux_tape_changer_list() -> Vec<TapeDeviceInfo> {
         let vendor = device
             .property_value("ID_VENDOR")
             .map(std::ffi::OsString::from)
-            .and_then(|s| {
-                if let Ok(s) = s.into_string() {
-                    Some(s)
-                } else {
-                    None
-                }
-            })
+            .and_then(|s| s.into_string().ok())
             .unwrap_or_else(|| String::from("unknown"));
 
         let model = device
             .property_value("ID_MODEL")
             .map(std::ffi::OsString::from)
-            .and_then(|s| {
-                if let Ok(s) = s.into_string() {
-                    Some(s)
-                } else {
-                    None
-                }
-            })
+            .and_then(|s| s.into_string().ok())
             .unwrap_or_else(|| String::from("unknown"));
 
-        let dev_path = format!("/dev/tape/by-id/scsi-{}", serial);
+        let dev_path = format!("/dev/tape/by-id/scsi-{serial}");
 
         if PathBuf::from(&dev_path).exists() {
             list.push(TapeDeviceInfo {
@@ -194,13 +176,8 @@ pub fn lto_tape_device_list() -> Vec<TapeDeviceInfo> {
         let serial = match device
             .property_value("ID_SCSI_SERIAL")
             .map(std::ffi::OsString::from)
-            .and_then(|s| {
-                if let Ok(s) = s.into_string() {
-                    Some(s)
-                } else {
-                    None
-                }
-            }) {
+            .and_then(|s| s.into_string().ok())
+        {
             None => continue,
             Some(serial) => serial,
         };
@@ -208,28 +185,16 @@ pub fn lto_tape_device_list() -> Vec<TapeDeviceInfo> {
         let vendor = device
             .property_value("ID_VENDOR")
             .map(std::ffi::OsString::from)
-            .and_then(|s| {
-                if let Ok(s) = s.into_string() {
-                    Some(s)
-                } else {
-                    None
-                }
-            })
+            .and_then(|s| s.into_string().ok())
             .unwrap_or_else(|| String::from("unknown"));
 
         let model = device
             .property_value("ID_MODEL")
             .map(std::ffi::OsString::from)
-            .and_then(|s| {
-                if let Ok(s) = s.into_string() {
-                    Some(s)
-                } else {
-                    None
-                }
-            })
+            .and_then(|s| s.into_string().ok())
             .unwrap_or_else(|| String::from("unknown"));
 
-        let dev_path = format!("/dev/tape/by-id/scsi-{}-sg", serial);
+        let dev_path = format!("/dev/tape/by-id/scsi-{serial}-sg");
 
         if PathBuf::from(&dev_path).exists() {
             list.push(TapeDeviceInfo {

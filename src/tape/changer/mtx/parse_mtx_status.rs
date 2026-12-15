@@ -5,12 +5,12 @@ use nom::bytes::complete::{tag, take_while};
 use pbs_tape::{DriveStatus, ElementStatus, MtxStatus, StorageElementStatus};
 
 use pbs_tools::nom::{
-    multispace0, multispace1, parse_complete, parse_error, parse_failure, parse_u64, IResult,
+    IResult, multispace0, multispace1, parse_complete, parse_error, parse_failure, parse_u64,
 };
 
 // Recognizes one line
 fn next_line(i: &str) -> IResult<&str, &str> {
-    let (i, line) = take_while(|c| (c != '\n'))(i)?;
+    let (i, line) = take_while(|c| c != '\n')(i)?;
     if i.is_empty() {
         Ok((i, line))
     } else {

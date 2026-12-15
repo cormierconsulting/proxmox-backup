@@ -1,31 +1,32 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use futures::FutureExt;
-use http::request::Parts;
-use http::{header, Response, StatusCode};
-use hyper::Body;
-use serde_json::{json, Value};
+use hyper::body::Incoming;
+use hyper::http::request::Parts;
+use hyper::http::{Response, StatusCode, header};
+use proxmox_http::Body;
+use serde_json::{Value, json};
 
 use proxmox_async::stream::AsyncReaderStream;
 use proxmox_router::{
-    list_subdirs_api_method, ApiHandler, ApiMethod, ApiResponseFuture, Permission, Router,
-    RpcEnvironment, SubdirMap,
+    ApiHandler, ApiMethod, ApiResponseFuture, Permission, Router, RpcEnvironment, SubdirMap,
+    list_subdirs_api_method,
 };
-use proxmox_schema::{api, BooleanSchema, IntegerSchema, ObjectSchema, Schema};
+use proxmox_schema::{BooleanSchema, IntegerSchema, ObjectSchema, Schema, api};
 use proxmox_sortable_macro::sortable;
 
 use pbs_api_types::{
-    Authid, TaskListItem, TaskStateType, Tokenname, Userid, DATASTORE_SCHEMA, NODE_SCHEMA,
-    PRIV_DATASTORE_MODIFY, PRIV_DATASTORE_VERIFY, PRIV_SYS_AUDIT, PRIV_SYS_MODIFY,
-    SYNC_JOB_WORKER_ID_REGEX, UPID, UPID_SCHEMA, VERIFICATION_JOB_WORKER_ID_REGEX,
+    Authid, DATASTORE_SCHEMA, NODE_SCHEMA, PRIV_DATASTORE_MODIFY, PRIV_DATASTORE_VERIFY,
+    PRIV_SYS_AUDIT, PRIV_SYS_MODIFY, SYNC_JOB_WORKER_ID_REGEX, TaskListItem, TaskStateType,
+    Tokenname, UPID, UPID_SCHEMA, Userid, VERIFICATION_JOB_WORKER_ID_REGEX,
 };
 
 use crate::api2::pull::check_pull_privs;
 
 use pbs_config::CachedUserInfo;
-use proxmox_rest_server::{upid_log_path, upid_read_status, TaskListInfoIterator, TaskState};
+use proxmox_rest_server::{TaskListInfoIterator, TaskState, upid_log_path, upid_read_status};
 
 pub const START_PARAM_SCHEMA: Schema =
     IntegerSchema::new("Start at this line when reading the tasklog")
@@ -96,7 +97,7 @@ fn check_job_privs(auth_id: &Authid, user_info: &CachedUserInfo, upid: &UPID) ->
                 &["datastore", workerid],
                 PRIV_DATASTORE_MODIFY,
                 true,
-            )
+            );
         }
         ("prune", Some(workerid)) | ("prunejob", Some(workerid)) => {
             let mut acl_path = vec!["datastore"];
@@ -140,7 +141,7 @@ fn check_job_store(upid: &UPID, store: &str) -> bool {
         | ("prunejob", Some(workerid))
         | ("backup", Some(workerid))
         | ("garbage_collection", Some(workerid)) => {
-            return workerid == store || workerid.starts_with(&format!("{}:", store));
+            return workerid == store || workerid.starts_with(&format!("{store}:"));
         }
         _ => {}
     };
@@ -178,10 +179,9 @@ pub fn tasktype(state: &TaskState) -> TaskStateType {
 }
 
 fn into_task_list_item(info: proxmox_rest_server::TaskListInfo) -> pbs_api_types::TaskListItem {
-    let (endtime, status) = info.state.map_or_else(
-        || (None, None),
-        |a| (Some(a.endtime()), Some(a.to_string())),
-    );
+    let (endtime, status) = info
+        .state
+        .map_or((None, None), |a| (Some(a.endtime()), Some(a.to_string())));
 
     pbs_api_types::TaskListItem {
         upid: info.upid_str,
@@ -252,7 +252,12 @@ fn into_task_list_item(info: proxmox_rest_server::TaskListInfo) -> pbs_api_types
             exitstatus: {
                 type: String,
                 optional: true,
-                description: "'OK', 'Error: <msg>', or 'unkwown'.",
+                description: "'OK', 'Error: <msg>', or 'unknown'.",
+            },
+            endtime: {
+                type: i64,
+                description: "The task end time (Epoch)",
+                optional: true,
             },
         },
     },
@@ -291,6 +296,10 @@ async fn get_task_status(param: Value, rpcenv: &mut dyn RpcEnvironment) -> Resul
         let exitstatus = upid_read_status(&upid).unwrap_or(TaskState::Unknown { endtime: 0 });
         result["status"] = Value::from("stopped");
         result["exitstatus"] = Value::from(exitstatus.to_string());
+        let endtime = exitstatus.endtime();
+        if endtime > 0 {
+            result["endtime"] = Value::from(endtime);
+        }
     };
 
     Ok(result)
@@ -321,7 +330,7 @@ pub const API_METHOD_READ_TASK_LOG: ApiMethod = ApiMethod::new(
 );
 fn read_task_log(
     _parts: Parts,
-    _req_body: Body,
+    _req_body: Incoming,
     param: Value,
     _info: &ApiMethod,
     rpcenv: Box<dyn RpcEnvironment>,
@@ -404,7 +413,7 @@ fn read_task_log(
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json.to_string()))
+            .body(json.to_string().into())
             .unwrap())
     }
     .boxed()
@@ -445,7 +454,7 @@ fn stop_task(param: Value, rpcenv: &mut dyn RpcEnvironment) -> Result<Value, Err
 }
 
 #[api(
-    streaming: true,
+    serializing: true,
     input: {
         properties: {
             node: {
@@ -597,11 +606,10 @@ pub fn list_tasks(
         match (&info.state, &statusfilter) {
             (Some(_), _) if running => continue,
             (Some(TaskState::OK { .. }), _) if errors => continue,
-            (Some(state), Some(filters)) => {
-                if !filters.contains(&tasktype(state)) {
-                    continue;
-                }
+            (Some(state), Some(filters)) if !filters.contains(&tasktype(state)) => {
+                continue;
             }
+            (None, _) if errors => continue,
             (None, Some(_)) => continue,
             _ => {}
         }

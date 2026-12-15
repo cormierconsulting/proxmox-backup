@@ -1,12 +1,12 @@
 use std::mem::{replace, take};
 
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use pbs_tools::nom::{
-    multispace0, multispace1, notspace1, parse_complete, parse_error, parse_failure, parse_u64,
-    IResult,
+    IResult, multispace0, multispace1, notspace1, parse_complete, parse_error, parse_failure,
+    parse_u64,
 };
 
 use nom::{
@@ -381,7 +381,7 @@ fn test_parse(output: &str) -> Result<(), Error> {
     let mut found_config = false;
 
     for (k, v) in parse_zpool_status(output)? {
-        println!("<{}> => '{}'", k, v);
+        println!("<{k}> => '{v}'");
         if k == "config" {
             let vdev_list = parse_zpool_status_config_tree(&v)?;
             let _tree = vdev_list_to_tree(&vdev_list);

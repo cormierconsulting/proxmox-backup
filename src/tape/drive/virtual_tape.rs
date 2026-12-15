@@ -3,10 +3,10 @@
 use std::fs::File;
 use std::io;
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use serde::{Deserialize, Serialize};
 
-use proxmox_sys::fs::{replace_file, CreateOptions};
+use proxmox_sys::fs::{CreateOptions, replace_file};
 
 use pbs_key_config::KeyConfig;
 use pbs_tape::{
@@ -78,13 +78,13 @@ impl VirtualTapeHandle {
 
     fn tape_index_path(&self, tape_name: &str) -> std::path::PathBuf {
         let mut path = self.path.clone();
-        path.push(format!("tape-{}.json", tape_name));
+        path.push(format!("tape-{tape_name}.json"));
         path
     }
 
     fn tape_file_path(&self, tape_name: &str, pos: usize) -> std::path::PathBuf {
         let mut path = self.path.clone();
-        path.push(format!("tapefile-{}-{}.json", pos, tape_name));
+        path.push(format!("tapefile-{pos}-{tape_name}.json"));
         path
     }
 
@@ -145,24 +145,6 @@ impl VirtualTapeHandle {
         Ok(())
     }
 
-    fn online_media_label_texts(&self) -> Result<Vec<String>, Error> {
-        let mut list = Vec::new();
-        for entry in std::fs::read_dir(&self.path)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_file() && path.extension() == Some(std::ffi::OsStr::new("json")) {
-                if let Some(name) = path.file_stem() {
-                    if let Some(name) = name.to_str() {
-                        if let Some(label) = name.strip_prefix("tape-") {
-                            list.push(label.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        Ok(list)
-    }
-
     #[allow(dead_code)]
     fn forward_space_count_files(&mut self, count: usize) -> Result<(), Error> {
         let mut status = self.load_status()?;
@@ -173,7 +155,7 @@ impl VirtualTapeHandle {
             }) => {
                 let index = self
                     .load_tape_index(name)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 let new_pos = *pos + count;
                 if new_pos <= index.files {
@@ -183,7 +165,7 @@ impl VirtualTapeHandle {
                 }
 
                 self.store_status(&status)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 Ok(())
             }
@@ -204,7 +186,7 @@ impl VirtualTapeHandle {
                 }
 
                 self.store_status(&status)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 Ok(())
             }
@@ -251,7 +233,7 @@ impl TapeDriver for VirtualTapeHandle {
             }) => {
                 let index = self
                     .load_tape_index(name)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 if file as usize > index.files {
                     bail!("invalid file nr");
@@ -260,7 +242,7 @@ impl TapeDriver for VirtualTapeHandle {
                 *pos = file as usize;
 
                 self.store_status(&status)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 Ok(())
             }
@@ -269,18 +251,18 @@ impl TapeDriver for VirtualTapeHandle {
     }
 
     fn read_next_file(&mut self) -> Result<Box<dyn TapeRead>, BlockReadError> {
-        let mut status = self.load_status().map_err(|err| {
-            BlockReadError::Error(io::Error::new(io::ErrorKind::Other, err.to_string()))
-        })?;
+        let mut status = self
+            .load_status()
+            .map_err(|err| BlockReadError::Error(io::Error::other(err.to_string())))?;
 
         match status.current_tape {
             Some(VirtualTapeStatus {
                 ref name,
                 ref mut pos,
             }) => {
-                let index = self.load_tape_index(name).map_err(|err| {
-                    BlockReadError::Error(io::Error::new(io::ErrorKind::Other, err.to_string()))
-                })?;
+                let index = self
+                    .load_tape_index(name)
+                    .map_err(|err| BlockReadError::Error(io::Error::other(err.to_string())))?;
 
                 if *pos >= index.files {
                     return Err(BlockReadError::EndOfStream);
@@ -290,9 +272,8 @@ impl TapeDriver for VirtualTapeHandle {
                 let file = std::fs::OpenOptions::new().read(true).open(path)?;
 
                 *pos += 1;
-                self.store_status(&status).map_err(|err| {
-                    BlockReadError::Error(io::Error::new(io::ErrorKind::Other, err.to_string()))
-                })?;
+                self.store_status(&status)
+                    .map_err(|err| BlockReadError::Error(io::Error::other(err.to_string())))?;
 
                 let reader = EmulateTapeReader::new(file);
                 let reader = BlockedReader::open(reader)?;
@@ -307,7 +288,7 @@ impl TapeDriver for VirtualTapeHandle {
     fn write_file(&mut self) -> Result<Box<dyn TapeWrite>, io::Error> {
         let mut status = self
             .load_status()
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+            .map_err(|err| io::Error::other(err.to_string()))?;
 
         match status.current_tape {
             Some(VirtualTapeStatus {
@@ -316,7 +297,7 @@ impl TapeDriver for VirtualTapeHandle {
             }) => {
                 let mut index = self
                     .load_tape_index(name)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 for i in *pos..index.files {
                     let path = self.tape_file_path(name, i);
@@ -331,7 +312,7 @@ impl TapeDriver for VirtualTapeHandle {
                 index.files = *pos + 1;
 
                 self.store_tape_index(name, &index)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 let path = self.tape_file_path(name, *pos);
                 let file = std::fs::OpenOptions::new()
@@ -343,7 +324,7 @@ impl TapeDriver for VirtualTapeHandle {
                 *pos = index.files;
 
                 self.store_status(&status)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 let mut free_space = 0;
                 if used_space < self.max_size {
@@ -368,12 +349,12 @@ impl TapeDriver for VirtualTapeHandle {
             }) => {
                 let index = self
                     .load_tape_index(name)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 *pos = index.files;
 
                 self.store_status(&status)
-                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    .map_err(|err| io::Error::other(err.to_string()))?;
 
                 Ok(())
             }
@@ -501,7 +482,7 @@ impl MediaChange for VirtualTapeHandle {
 
         let mut slots = Vec::new();
         let label_texts = self.online_media_label_texts()?;
-        let max_slots = ((label_texts.len() + 7) / 8) * 8;
+        let max_slots = label_texts.len().div_ceil(8) * 8;
 
         for i in 0..max_slots {
             let status = if let Some(label_text) = label_texts.get(i) {
@@ -550,11 +531,11 @@ impl MediaChange for VirtualTapeHandle {
     /// We automatically create an empty virtual tape here (if it does
     /// not exist already)
     fn load_media(&mut self, label: &str) -> Result<MtxStatus, Error> {
-        let name = format!("tape-{}.json", label);
+        let name = format!("tape-{label}.json");
         let mut path = self.path.clone();
         path.push(&name);
         if !path.exists() {
-            eprintln!("unable to find tape {} - creating file {:?}", label, path);
+            eprintln!("unable to find tape {label} - creating file {path:?}");
             let index = TapeIndex { files: 0 };
             self.store_tape_index(label, &index)?;
         }
@@ -574,6 +555,28 @@ impl MediaChange for VirtualTapeHandle {
         // Note: we currently simply ignore target_slot
         self.eject_media()?;
         self.status()
+    }
+
+    /// List the virtual tapes in the directory of the drive
+    ///
+    /// The default implementation must not be used here: it derives the list from the
+    /// status, and the status gets its slots from this list.
+    fn online_media_label_texts(&mut self) -> Result<Vec<String>, Error> {
+        let mut list = Vec::new();
+        for entry in std::fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() && path.extension() == Some(std::ffi::OsStr::new("json")) {
+                if let Some(name) = path.file_stem() {
+                    if let Some(name) = name.to_str() {
+                        if let Some(label) = name.strip_prefix("tape-") {
+                            list.push(label.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(list)
     }
 
     fn clean_drive(&mut self) -> Result<MtxStatus, Error> {
@@ -622,7 +625,7 @@ impl MediaChange for VirtualTapeDrive {
     }
 
     fn online_media_label_texts(&mut self) -> Result<Vec<String>, Error> {
-        let handle = open_virtual_tape_drive(self)?;
+        let mut handle = open_virtual_tape_drive(self)?;
         handle.online_media_label_texts()
     }
 

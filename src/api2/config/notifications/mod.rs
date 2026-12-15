@@ -3,16 +3,16 @@ use serde::Serialize;
 use serde_json::Value;
 use std::cmp::Ordering;
 
-use proxmox_router::{list_subdirs_api_method, ApiMethod, Permission, RpcEnvironment};
+use proxmox_router::{ApiMethod, Permission, RpcEnvironment, list_subdirs_api_method};
 use proxmox_router::{Router, SubdirMap};
 use proxmox_schema::api;
 use proxmox_sortable_macro::sortable;
 
-use crate::api2::admin::datastore::get_datastore_list;
-use pbs_api_types::PRIV_SYS_AUDIT;
+use pbs_api_types::{Authid, PRIV_SYS_AUDIT};
 
+use crate::api2::admin::datastore::list_datastores_checked;
 use crate::api2::admin::prune::list_prune_jobs;
-use crate::api2::admin::sync::list_sync_jobs;
+use crate::api2::admin::sync::{ListSyncDirection, list_config_sync_jobs};
 use crate::api2::admin::verify::list_verification_jobs;
 use crate::api2::config::media_pool::list_pools;
 use crate::api2::tape::backup::list_tape_backup_jobs;
@@ -22,6 +22,7 @@ pub mod matchers;
 pub mod sendmail;
 pub mod smtp;
 pub mod targets;
+pub mod webhook;
 
 #[sortable]
 const SUBDIRS: SubdirMap = &sorted!([
@@ -41,6 +42,7 @@ const ENDPOINT_SUBDIRS: SubdirMap = &sorted!([
     ("gotify", &gotify::ROUTER),
     ("sendmail", &sendmail::ROUTER),
     ("smtp", &smtp::ROUTER),
+    ("webhook", &webhook::ROUTER),
 ]);
 
 const ENDPOINT_ROUTER: Router = Router::new()
@@ -112,12 +114,13 @@ pub fn get_fields() -> Result<Vec<MatchableField>, Error> {
 /// List all known, matchable metadata field values.
 pub fn get_values(
     param: Value,
-    info: &ApiMethod,
+    _info: &ApiMethod,
     rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<Vec<MatchableValue>, Error> {
     let mut values = Vec::new();
 
-    let datastores = get_datastore_list(param.clone(), info, rpcenv)?;
+    let auth_id: Authid = rpcenv.get_auth_id().unwrap().parse()?;
+    let datastores = list_datastores_checked(&auth_id, true)?;
 
     for datastore in datastores {
         values.push(MatchableValue {
@@ -154,7 +157,8 @@ pub fn get_values(
         });
     }
 
-    let sync_jobs = list_sync_jobs(None, param.clone(), rpcenv)?;
+    let sync_jobs =
+        list_config_sync_jobs(None, Some(ListSyncDirection::All), param.clone(), rpcenv)?;
     for job in sync_jobs {
         values.push(MatchableValue {
             field: "job-id".into(),
@@ -187,6 +191,7 @@ pub fn get_values(
         "system-mail",
         "tape-backup",
         "tape-load",
+        "thresholds",
         "verify",
     ] {
         values.push(MatchableValue {

@@ -5,21 +5,21 @@ use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt},
     time,
 };
 
-use nix::sys::signal::{kill, Signal};
+use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
 use proxmox_sys::fd::fd_change_cloexec;
-use proxmox_sys::fs::{create_path, file_read_string, make_tmp_file, CreateOptions};
+use proxmox_sys::fs::{CreateOptions, create_path, file_read_string, make_tmp_file};
 use proxmox_sys::logrotate::LogRotate;
 
-use pbs_client::{VsockClient, DEFAULT_VSOCK_PORT};
+use pbs_client::{DEFAULT_VSOCK_PORT, VsockClient};
 
 use super::SnapRestoreDetails;
 use crate::{backup_user, cpio};
@@ -51,7 +51,7 @@ fn create_restore_log_dir() -> Result<String, Error> {
     Ok(logpath)
 }
 
-fn validate_img_existance(debug: bool) -> Result<(), Error> {
+fn validate_img_existence(debug: bool) -> Result<(), Error> {
     let kernel = PathBuf::from(pbs_buildcfg::PROXMOX_BACKUP_KERNEL_FN);
     let initramfs = PathBuf::from(if debug {
         pbs_buildcfg::PROXMOX_BACKUP_INITRAMFS_DBG_FN
@@ -59,7 +59,9 @@ fn validate_img_existance(debug: bool) -> Result<(), Error> {
         pbs_buildcfg::PROXMOX_BACKUP_INITRAMFS_FN
     });
     if !kernel.exists() || !initramfs.exists() {
-        bail!("cannot run file-restore VM: package 'proxmox-backup-restore-image' is not (correctly) installed");
+        bail!(
+            "cannot run file-restore VM: package 'proxmox-backup-restore-image' is not (correctly) installed"
+        );
     }
     Ok(())
 }
@@ -213,7 +215,7 @@ pub async fn start_vm(
 
     let debug = debug_mode();
 
-    validate_img_existance(debug)?;
+    validate_img_existence(debug)?;
 
     let pid;
     let (mut pid_file, pid_path) =
@@ -279,19 +281,19 @@ pub async fn start_vm(
         if !file.ends_with(".img.fidx") {
             continue;
         }
-        drives.push("-drive".to_owned());
+        drives.push("-blockdev".to_owned());
         let keyfile = if let Some(ref keyfile) = details.keyfile {
-            format!(",,keyfile={keyfile}")
+            format!(",keyfile={keyfile}")
         } else {
             "".to_owned()
         };
         let namespace = if details.namespace.is_root() {
             String::new()
         } else {
-            format!(",,namespace={}", details.namespace)
+            format!(",namespace={}", details.namespace)
         };
         drives.push(format!(
-            "file=pbs:repository={}{},,snapshot={},,archive={}{},read-only=on,if=none,id=drive{}",
+            "driver=pbs,repository={}{},snapshot={},archive={}{},read-only=on,node-name=drive{}",
             details.repo, namespace, details.snapshot, file, keyfile, id
         ));
 
@@ -316,7 +318,6 @@ pub async fn start_vm(
     } else {
         // add more RAM if many drives are given
         match id {
-            f if f < 10 => 192,
             f if f < 20 => 256,
             _ => 384,
         }
@@ -334,14 +335,10 @@ pub async fn start_vm(
         ));
         qemu_cmd.args(&drives);
         qemu_cmd.arg("-device");
-        qemu_cmd.arg(format!(
-            "vhost-vsock-pci,guest-cid={},disable-legacy=on",
-            cid
-        ));
+        qemu_cmd.arg(format!("vhost-vsock-pci,guest-cid={cid},disable-legacy=on"));
         qemu_cmd.arg("-chardev");
         qemu_cmd.arg(format!(
-            "socket,id=qmp,path={}{}.sock,server=on,wait=off",
-            QMP_SOCKET_PREFIX, cid
+            "socket,id=qmp,path={QMP_SOCKET_PREFIX}{cid}.sock,server=on,wait=off"
         ));
         qemu_cmd.arg("-mon");
         qemu_cmd.arg("chardev=qmp,mode=control");
@@ -350,8 +347,7 @@ pub async fn start_vm(
             let debug_args = [
                 "-chardev",
                 &format!(
-                    "socket,id=debugser,path=/run/proxmox-backup/file-restore-serial-{}.sock,server=on,wait=off",
-                    cid
+                    "socket,id=debugser,path=/run/proxmox-backup/file-restore-serial-{cid}.sock,server=on,wait=off"
                 ),
                 "-serial",
                 "chardev:debugser",

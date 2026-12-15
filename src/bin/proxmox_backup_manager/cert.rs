@@ -1,4 +1,4 @@
-use anyhow::{bail, Error};
+use anyhow::{Error, bail};
 
 use proxmox_router::cli::*;
 use proxmox_schema::api;
@@ -16,13 +16,13 @@ fn cert_info() -> Result<(), Error> {
     if let Some(san) = cert.subject_alt_names() {
         for name in san.iter() {
             if let Some(v) = name.dnsname() {
-                println!("    DNS:{}", v);
+                println!("    DNS:{v}");
             } else if let Some(v) = name.ipaddress() {
-                println!("    IP:{:?}", v);
+                println!("    IP:{v:?}");
             } else if let Some(v) = name.email() {
-                println!("    EMAIL:{}", v);
+                println!("    EMAIL:{v}");
             } else if let Some(v) = name.uri() {
-                println!("    URI:{}", v);
+                println!("    URI:{v}");
             }
         }
     }
@@ -48,7 +48,7 @@ fn cert_info() -> Result<(), Error> {
     input: {
         properties: {
             force: {
-	        description: "Force generation of new SSL certifate.",
+	        description: "Force generation of new SSL certificate.",
 	        type:  Boolean,
 	        optional:true,
 	    },
@@ -56,6 +56,8 @@ fn cert_info() -> Result<(), Error> {
     },
 )]
 /// Update node certificates and generate all needed files/directories.
+/// If either the authentication key or CSRF secret key does not exist, each will be generated.
+/// These two keys will go into effect the next time the `proxmox-backup.service` is started.
 fn update_certs(force: Option<bool>) -> Result<(), Error> {
     config::create_configdir()?;
 

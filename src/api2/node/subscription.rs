@@ -1,39 +1,47 @@
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 use serde_json::Value;
 
-use proxmox_http::client::Client;
 use proxmox_http::HttpOptions;
+use proxmox_http::client::Client;
 use proxmox_router::{Permission, Router, RpcEnvironment};
 use proxmox_schema::api;
-use proxmox_subscription::{SubscriptionInfo, SubscriptionStatus};
+use proxmox_subscription::{
+    SetSubscription, SubscriptionInfo, SubscriptionStatus, UpdateSubscription,
+};
 use proxmox_sys::fs::CreateOptions;
 
-use pbs_api_types::{
-    Authid, NODE_SCHEMA, PRIV_SYS_AUDIT, PRIV_SYS_MODIFY, SUBSCRIPTION_KEY_SCHEMA,
-};
+use pbs_api_types::{Authid, NODE_SCHEMA, PRIV_SYS_AUDIT, PRIV_SYS_MODIFY};
 
-use crate::config::node;
 use crate::tools::{DEFAULT_USER_AGENT_STRING, PROXMOX_BACKUP_TCP_KEEPALIVE_TIME};
 
 use pbs_buildcfg::PROXMOX_BACKUP_SUBSCRIPTION_FN;
 use pbs_config::CachedUserInfo;
+use pbs_config::node;
 
 const PRODUCT_URL: &str = "https://www.proxmox.com/en/proxmox-backup-server/pricing";
 const APT_AUTH_FN: &str = "/etc/apt/auth.conf.d/pbs.conf";
 const APT_AUTH_URL: &str = "enterprise.proxmox.com/debian/pbs";
 
-pub fn subscription_file_opts() -> Result<CreateOptions, Error> {
-    let backup_user = pbs_config::backup_user()?;
-    let mode = nix::sys::stat::Mode::from_bits_truncate(0o0640);
-    Ok(CreateOptions::new()
-        .perm(mode)
-        .owner(nix::unistd::ROOT)
-        .group(backup_user.gid))
-}
-
 fn apt_auth_file_opts() -> CreateOptions {
     let mode = nix::sys::stat::Mode::from_bits_truncate(0o0600);
     CreateOptions::new().perm(mode).owner(nix::unistd::ROOT)
+}
+
+/// arm64 subscription keys carry an explicit '-arm-' marker that x86 keys lack, so a key is bound
+/// to the architecture it was issued for. Returns an error if `key` is for a different architecture
+/// than this host. The daemon is compiled for the host it runs on, so the host architecture is
+/// known at compile time and no runtime `dpkg` query is needed.
+pub fn check_key_arch(key: &str) -> Result<(), Error> {
+    let key_is_arm64 = key.contains("-arm-");
+    let host_is_arm64 = cfg!(target_arch = "aarch64");
+    if key_is_arm64 != host_is_arm64 {
+        let key_arch = if key_is_arm64 { "arm64" } else { "amd64" };
+        let host_arch = if host_is_arm64 { "arm64" } else { "amd64" };
+        bail!(
+            "subscription key is for the '{key_arch}' architecture, but this host is '{host_arch}'"
+        );
+    }
+    Ok(())
 }
 
 fn check_and_write_subscription(key: String, server_id: String) -> Result<(), Error> {
@@ -58,7 +66,7 @@ fn check_and_write_subscription(key: String, server_id: String) -> Result<(), Er
 
     proxmox_subscription::files::write_subscription(
         PROXMOX_BACKUP_SUBSCRIPTION_FN,
-        subscription_file_opts()?,
+        proxmox_product_config::privileged_create_options(),
         &info,
     )
     .map_err(|e| format_err!("Error writing updated subscription status - {}", e))?;
@@ -78,11 +86,9 @@ fn check_and_write_subscription(key: String, server_id: String) -> Result<(), Er
             node: {
                 schema: NODE_SCHEMA,
             },
-            force: {
-                description: "Always connect to server, even if information in cache is up to date.",
-                type: bool,
-                optional: true,
-                default: false,
+            params: {
+                type: UpdateSubscription,
+                flatten: true,
             },
         },
     },
@@ -92,7 +98,8 @@ fn check_and_write_subscription(key: String, server_id: String) -> Result<(), Er
     },
 )]
 /// Check and update subscription status.
-pub fn check_subscription(force: bool) -> Result<(), Error> {
+pub fn check_subscription(params: UpdateSubscription) -> Result<(), Error> {
+    let force = params.force.unwrap_or(false);
     let mut info = match proxmox_subscription::files::read_subscription(
         PROXMOX_BACKUP_SUBSCRIPTION_FN,
         &[proxmox_subscription::files::DEFAULT_SIGNING_KEY],
@@ -102,15 +109,25 @@ pub fn check_subscription(force: bool) -> Result<(), Error> {
         Ok(None) => return Ok(()),
     };
 
-    let server_id = proxmox_subscription::get_hardware_address()?;
+    let server_id = if let Some(existing) = info.serverid.as_ref() {
+        existing.to_owned()
+    } else {
+        proxmox_subscription::get_hardware_address_candidates()?
+            .first()
+            .ok_or_else(|| format_err!("Failed to generate serverid"))?
+            .to_string()
+    };
+
     let key = if let Some(key) = info.key.as_ref() {
+        // must run before the early return for a still-active subscription further below
+        check_key_arch(key)?;
         // always update apt auth if we have a key to ensure user can access enterprise repo
         proxmox_subscription::files::update_apt_auth(
             APT_AUTH_FN,
             apt_auth_file_opts(),
             APT_AUTH_URL,
             Some(key.to_owned()),
-            Some(server_id.to_owned()),
+            Some(server_id.clone()),
         )?;
         key.to_owned()
     } else {
@@ -118,12 +135,15 @@ pub fn check_subscription(force: bool) -> Result<(), Error> {
     };
 
     if info.is_signed() {
-        bail!("Updating offline key not possible - please remove and re-add subscription key to switch to online key.");
+        bail!(
+            "Updating offline key not possible - please remove and re-add subscription key to switch to online key."
+        );
     }
 
     if !force && info.status == SubscriptionStatus::Active {
         // will set to INVALID if last check too long ago
         info.check_age(true);
+
         if info.status == SubscriptionStatus::Active {
             return Ok(());
         }
@@ -150,20 +170,35 @@ pub fn get_subscription(
     _param: Value,
     rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<SubscriptionInfo, Error> {
-    let info = match proxmox_subscription::files::read_subscription(
+    let mut info = match proxmox_subscription::files::read_subscription(
         PROXMOX_BACKUP_SUBSCRIPTION_FN,
         &[proxmox_subscription::files::DEFAULT_SIGNING_KEY],
     ) {
         Err(err) => bail!("could not read subscription status: {}", err),
         Ok(Some(info)) => info,
-        Ok(None) => SubscriptionInfo {
-            status: SubscriptionStatus::NotFound,
-            message: Some("There is no subscription key".into()),
-            serverid: Some(proxmox_subscription::get_hardware_address()?),
-            url: Some(PRODUCT_URL.into()),
-            ..Default::default()
-        },
+        Ok(None) => {
+            let candidates = proxmox_subscription::get_hardware_address_candidates()?;
+            let serverid = candidates
+                .first()
+                .ok_or_else(|| format_err!("Failed to generate serverid"))?;
+            SubscriptionInfo {
+                status: SubscriptionStatus::NotFound,
+                message: Some("There is no subscription key".into()),
+                serverid: Some(serverid.to_string()),
+                url: Some(PRODUCT_URL.into()),
+                ..Default::default()
+            }
+        }
     };
+
+    // an offline key can be written directly and a key file can be copied between hosts, so flag a
+    // stored key that does not match this host's architecture, mirroring the reject on 'set'.
+    if let Some(key) = info.key.as_deref() {
+        if let Err(err) = check_key_arch(key) {
+            info.status = SubscriptionStatus::Invalid;
+            info.message = Some(err.to_string());
+        }
+    }
 
     let auth_id: Authid = rpcenv.get_auth_id().unwrap().parse()?;
     let user_info = CachedUserInfo::new()?;
@@ -188,8 +223,9 @@ pub fn get_subscription(
             node: {
                 schema: NODE_SCHEMA,
             },
-            key: {
-                schema: SUBSCRIPTION_KEY_SCHEMA,
+            params: {
+                type: SetSubscription,
+                flatten: true,
             },
         },
     },
@@ -199,10 +235,21 @@ pub fn get_subscription(
     },
 )]
 /// Set a subscription key and check it.
-pub fn set_subscription(key: String) -> Result<(), Error> {
-    let server_id = proxmox_subscription::get_hardware_address()?;
+pub fn set_subscription(params: SetSubscription) -> Result<(), Error> {
+    // SetSubscription stays product-neutral; enforce the PBS key pattern locally so bad keys fail fast.
+    pbs_api_types::SUBSCRIPTION_KEY_SCHEMA
+        .parse_simple_value(&params.key)
+        .map_err(|err| format_err!("invalid subscription key: {err}"))?;
 
-    check_and_write_subscription(key, server_id)
+    // a key is bound to the architecture it was issued for, so reject a mismatched one
+    check_key_arch(&params.key)?;
+
+    let server_id = proxmox_subscription::get_hardware_address_candidates()?
+        .first()
+        .ok_or_else(|| format_err!("Failed to generate serverid"))?
+        .to_string();
+
+    check_and_write_subscription(params.key, server_id)
 }
 
 #[api(

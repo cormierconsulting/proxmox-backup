@@ -1,23 +1,32 @@
 //! Access control (Users, Permissions and Authentication)
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail, format_err};
 
-use serde_json::Value;
+use hyper::Response;
+use hyper::header::CONTENT_TYPE;
+use hyper::http::request::Parts;
+use serde_json::{Value, json};
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use proxmox_auth_api::api::{API_METHOD_CREATE_TICKET_HTTP_ONLY, API_METHOD_VERIFY_VNC_TICKET};
+use proxmox_auth_api::types::{CreateTicket, CreateTicketResponse};
 use proxmox_router::{
-    http_bail, http_err, list_subdirs_api_method, Permission, Router, RpcEnvironment, SubdirMap,
+    ApiHandler, ApiMethod, ApiResponseFuture, Permission, Router, RpcEnvironment, SubdirMap,
+    http_bail, http_err, list_subdirs_api_method,
 };
-use proxmox_schema::api;
+use proxmox_schema::{
+    AllOfSchema, ApiType, BooleanSchema, ObjectSchema, ParameterSchema, ReturnType, api,
+};
 use proxmox_sortable_macro::sortable;
 
 use pbs_api_types::{
-    Authid, User, Userid, ACL_PATH_SCHEMA, PASSWORD_FORMAT, PASSWORD_SCHEMA, PRIVILEGES,
-    PRIV_PERMISSIONS_MODIFY, PRIV_SYS_AUDIT,
+    ACL_PATH_SCHEMA, Authid, PASSWORD_FORMAT, PBS_PASSWORD_SCHEMA, PRIV_PERMISSIONS_MODIFY,
+    PRIV_SYS_AUDIT, PRIVILEGES, User, Userid,
 };
-use pbs_config::acl::AclTreeNode;
 use pbs_config::CachedUserInfo;
+use pbs_config::acl::AclTreeNode;
 
 pub mod acl;
 pub mod domain;
@@ -26,21 +35,44 @@ pub mod role;
 pub mod tfa;
 pub mod user;
 
-/// Perform first-factor (password) authentication only. Ignore password for the root user.
+pub(crate) fn check_root_target(rpcenv: &dyn RpcEnvironment, userid: &Userid) -> Result<(), Error> {
+    if userid == Userid::root_userid() {
+        let authid: Authid = rpcenv
+            .get_auth_id()
+            .ok_or_else(|| format_err!("no authid available"))?
+            .parse()?;
+        if authid != *Authid::root_auth_id() {
+            http_bail!(FORBIDDEN, "only 'root@pam' can modify 'root@pam'");
+        }
+    }
+    Ok(())
+}
+
+/// Perform first-factor (password) authentication only. Reject API tokens, restrict modifications
+/// of `root@pam` to `root@pam`, and skip password confirmation for `root@pam`.
 /// Otherwise check the current user's password.
 ///
 /// This means that user admins need to type in their own password while editing a user, and
 /// regular users, which can only change their own settings (checked at the API level), can change
 /// their own settings using their own password.
-pub(self) async fn user_update_auth<S: AsRef<str>>(
+async fn user_update_auth<S: AsRef<str>>(
     rpcenv: &mut dyn RpcEnvironment,
     userid: &Userid,
     password: Option<S>,
     must_exist: bool,
 ) -> Result<(), Error> {
-    let authid: Authid = rpcenv.get_auth_id().unwrap().parse()?;
+    let authid: Authid = rpcenv
+        .get_auth_id()
+        .ok_or_else(|| format_err!("no authid available"))?
+        .parse()?;
 
-    if authid.user() != Userid::root_userid() {
+    if authid.is_token() {
+        http_bail!(FORBIDDEN, "API tokens cannot access this API endpoint");
+    }
+
+    check_root_target(rpcenv, userid)?;
+
+    if authid != *Authid::root_auth_id() {
         let client_ip = rpcenv.get_client_ip().map(|sa| sa.ip());
         let password = password.ok_or_else(|| http_err!(UNAUTHORIZED, "missing password"))?;
         #[allow(clippy::let_unit_value)]
@@ -75,7 +107,7 @@ pub(self) async fn user_update_auth<S: AsRef<str>>(
                 type: Userid,
             },
             password: {
-                schema: PASSWORD_SCHEMA,
+                schema: PBS_PASSWORD_SCHEMA,
             },
             "confirmation-password": {
                 type: String,
@@ -198,7 +230,7 @@ pub fn list_permissions(
         path: &str,
     ) -> HashSet<String> {
         for (sub_path, child_node) in node.children {
-            let sub_path = format!("{}/{}", path, &sub_path);
+            let sub_path = format!("{}/{}", path, sub_path);
             paths = populate_acl_paths(paths, child_node, &sub_path);
             paths.insert(sub_path);
         }
@@ -268,7 +300,13 @@ const SUBDIRS: SubdirMap = &sorted!([
     ),
     (
         "ticket",
-        &Router::new().post(&proxmox_auth_api::api::API_METHOD_CREATE_TICKET)
+        &Router::new()
+            .post(&API_METHOD_CREATE_TICKET_TOGGLE)
+            .delete(&proxmox_auth_api::api::API_METHOD_LOGOUT)
+    ),
+    (
+        "vncticket",
+        &Router::new().post(&API_METHOD_VERIFY_VNC_TICKET)
     ),
     ("openid", &openid::ROUTER),
     ("domains", &domain::ROUTER),
@@ -277,6 +315,89 @@ const SUBDIRS: SubdirMap = &sorted!([
     ("tfa", &tfa::ROUTER),
 ]);
 
+const API_METHOD_CREATE_TICKET_TOGGLE: ApiMethod = ApiMethod::new_full(
+    &proxmox_router::ApiHandler::AsyncHttpBodyParameters(&handle_ticket_toggle),
+    ParameterSchema::AllOf(&AllOfSchema::new(
+        "Either create a new HttpOnly ticket or a regular ticket.",
+        &[
+            &ObjectSchema::new(
+                "<INNER: Toggle between HttpOnly or legacy ticket endpoints.>",
+                &[(
+                    "http-only",
+                    true,
+                    &BooleanSchema::new("Whether the HttpOnly authentication flow should be used.")
+                        .default(false)
+                        .schema(),
+                )],
+            )
+            .schema(),
+            &CreateTicket::API_SCHEMA,
+        ],
+    )),
+)
+.returns(ReturnType::new(false, &CreateTicketResponse::API_SCHEMA))
+.protected(true)
+.access(None, &Permission::World);
+
+fn handle_ticket_toggle(
+    parts: Parts,
+    mut param: Value,
+    info: &'static ApiMethod,
+    mut rpcenv: Box<dyn RpcEnvironment>,
+) -> ApiResponseFuture {
+    // If the client specifies that they want to use HttpOnly cookies, prefer those.
+    if Some(true) == param["http-only"].take().as_bool() {
+        if let ApiHandler::AsyncHttpBodyParameters(handler) =
+            API_METHOD_CREATE_TICKET_HTTP_ONLY.handler
+        {
+            tracing::debug!("client requests HttpOnly authentication, using new endpoint...");
+            return handler(parts, param, info, rpcenv);
+        }
+    }
+
+    // Otherwise, default back to the previous ticket method.
+    Box::pin(async move {
+        let create_params: CreateTicket = serde_json::from_value(param)?;
+
+        let ticket_response =
+            proxmox_auth_api::api::create_ticket(create_params, rpcenv.as_mut()).await?;
+
+        let response = Response::builder().header(CONTENT_TYPE, "application/json");
+
+        Ok(response.body(
+            json!({"data": ticket_response, "status": 200, "success": true })
+                .to_string()
+                .into(),
+        )?)
+    })
+}
+
 pub const ROUTER: Router = Router::new()
     .get(&list_subdirs_api_method!(SUBDIRS))
     .subdirs(SUBDIRS);
+
+#[cfg(test)]
+mod test {
+    use pbs_api_types::Userid;
+    use proxmox_router::RpcEnvironment;
+    use proxmox_router::cli::CliEnvironment;
+
+    use super::check_root_target;
+
+    fn env_with_auth(auth_id: &str) -> CliEnvironment {
+        let mut env = CliEnvironment::new();
+        env.set_auth_id(Some(auth_id.to_string()));
+        env
+    }
+
+    #[test]
+    fn root_target_requires_root_user() {
+        let root: Userid = "root@pam".parse().unwrap();
+        let alice: Userid = "alice@pbs".parse().unwrap();
+
+        assert!(check_root_target(&env_with_auth("root@pam"), &root).is_ok());
+        assert!(check_root_target(&env_with_auth("admin@pbs"), &root).is_err());
+        assert!(check_root_target(&env_with_auth("root@pam!tok"), &root).is_err());
+        assert!(check_root_target(&env_with_auth("admin@pbs"), &alice).is_ok());
+    }
+}

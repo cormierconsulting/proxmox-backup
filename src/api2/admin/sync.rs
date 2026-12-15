@@ -1,32 +1,71 @@
 //! Datastore Synchronization Job Management
 
-use anyhow::{bail, format_err, Error};
+use anyhow::{Error, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use proxmox_router::{
-    list_subdirs_api_method, ApiMethod, Permission, Router, RpcEnvironment, RpcEnvironmentType,
-    SubdirMap,
+    ApiMethod, Permission, Router, RpcEnvironment, RpcEnvironmentType, SubdirMap,
+    list_subdirs_api_method,
 };
 use proxmox_schema::api;
 use proxmox_sortable_macro::sortable;
 
-use pbs_api_types::{Authid, SyncJobConfig, SyncJobStatus, DATASTORE_SCHEMA, JOB_ID_SCHEMA};
-use pbs_config::sync;
+use pbs_api_types::{
+    Authid, DATASTORE_SCHEMA, JOB_ID_SCHEMA, SyncDirection, SyncJobConfig, SyncJobStatus,
+};
 use pbs_config::CachedUserInfo;
+use pbs_config::sync;
 
 use crate::{
-    api2::{
-        config::sync::{check_sync_job_modify_access, check_sync_job_read_access},
-        pull::do_sync_job,
-    },
-    server::jobstate::{compute_schedule_status, Job, JobState},
+    api2::config::sync::{check_sync_job_modify_access, check_sync_job_read_access},
+    server::jobstate::{Job, compute_schedule_status},
+    server::sync::do_sync_job,
 };
+
+// FIXME: 4.x make 'all' the default
+#[api()]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+/// The direction of the listed sync jobs: push, pull or all.
+pub enum ListSyncDirection {
+    /// All directions
+    All,
+    /// Sync direction push
+    Push,
+    /// Sync direction pull
+    #[default]
+    Pull,
+}
+
+impl From<SyncDirection> for ListSyncDirection {
+    fn from(value: SyncDirection) -> Self {
+        match value {
+            SyncDirection::Pull => ListSyncDirection::Pull,
+            SyncDirection::Push => ListSyncDirection::Push,
+        }
+    }
+}
+
+impl ListSyncDirection {
+    /// Checks whether a `ListSyncDirection` matches a given `SyncDirection`
+    pub fn matches(&self, other: SyncDirection) -> bool {
+        if *self == ListSyncDirection::All {
+            return true;
+        }
+        *self == other.into()
+    }
+}
 
 #[api(
     input: {
         properties: {
             store: {
                 schema: DATASTORE_SCHEMA,
+                optional: true,
+            },
+            "sync-direction": {
+                type: ListSyncDirection,
                 optional: true,
             },
         },
@@ -41,9 +80,10 @@ use crate::{
         permission: &Permission::Anybody,
     },
 )]
-/// List all sync jobs
-pub fn list_sync_jobs(
+/// List all configured sync jobs
+pub fn list_config_sync_jobs(
     store: Option<String>,
+    sync_direction: Option<ListSyncDirection>,
     _param: Value,
     rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<Vec<SyncJobStatus>, Error> {
@@ -52,25 +92,27 @@ pub fn list_sync_jobs(
 
     let (config, digest) = sync::config()?;
 
-    let job_config_iter = config
-        .convert_to_typed_array("sync")?
-        .into_iter()
-        .filter(|job: &SyncJobConfig| {
-            if let Some(store) = &store {
-                &job.store == store
-            } else {
-                true
-            }
-        })
-        .filter(|job: &SyncJobConfig| check_sync_job_read_access(&user_info, &auth_id, job));
+    let sync_direction = sync_direction.unwrap_or_default();
 
-    let mut list = Vec::new();
+    let mut list = Vec::with_capacity(config.sections.len());
+    for (_, (_, job)) in config.sections.into_iter() {
+        let job: SyncJobConfig = serde_json::from_value(job)?;
+        let direction = job.sync_direction.unwrap_or_default();
 
-    for job in job_config_iter {
-        let last_state = JobState::load("syncjob", &job.id)
-            .map_err(|err| format_err!("could not open statefile for {}: {}", &job.id, err))?;
+        match &store {
+            Some(store) if &job.store != store => continue,
+            _ => {}
+        }
 
-        let status = compute_schedule_status(&last_state, job.schedule.as_deref())?;
+        if !sync_direction.matches(direction) {
+            continue;
+        }
+
+        if !check_sync_job_read_access(&user_info, &auth_id, &job) {
+            continue;
+        }
+
+        let status = compute_schedule_status("syncjob", &job.id, job.schedule.as_deref())?;
 
         list.push(SyncJobStatus {
             config: job,
@@ -109,7 +151,7 @@ pub fn run_sync_job(
     let sync_job: SyncJobConfig = config.lookup("sync", &id)?;
 
     if !check_sync_job_modify_access(&user_info, &auth_id, &sync_job) {
-        bail!("permission check failed");
+        bail!("permission check failed, '{auth_id}' is missing access");
     }
 
     let job = Job::new("syncjob", &id)?;
@@ -129,5 +171,5 @@ const SYNC_INFO_ROUTER: Router = Router::new()
     .subdirs(SYNC_INFO_SUBDIRS);
 
 pub const ROUTER: Router = Router::new()
-    .get(&API_METHOD_LIST_SYNC_JOBS)
+    .get(&API_METHOD_LIST_CONFIG_SYNC_JOBS)
     .match_all("id", &SYNC_INFO_ROUTER);

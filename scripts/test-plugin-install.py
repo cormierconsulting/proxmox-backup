@@ -111,19 +111,20 @@ try:
     for _ in range(60):
         try:
             status, version = request("GET", "/api2/json/version")
-            if status == 200:
+            if status in [200, 401, 403]:
                 break
         except (OSError, urllib.error.URLError):
             pass
         if any(process.poll() is not None for process in processes):
             raise RuntimeError("PBS daemon exited during startup; see isolated lab logs")
         time.sleep(1)
-    check("installed native PBS version endpoint", status == 200 and version["data"]["version"] == "4.2" and version["data"]["release"] == "15")
-    expected_revision = json.loads((release / "build-provenance.json").read_text())["source_commit"]
-    check("installed binaries match the release source commit", version["data"]["repoid"].strip() == expected_revision)
     status, login = request("POST", "/api2/json/access/ticket", {"username": "root@pam", "password": password})
     check("native PBS authentication", status == 200)
     auth = login["data"]
+    status, version = request("GET", "/api2/json/version", auth=auth)
+    check("installed native PBS version endpoint", status == 200 and version["data"]["version"] == "4.2" and version["data"]["release"] == "15")
+    expected_revision = json.loads((release / "build-provenance.json").read_text())["source_commit"]
+    check("installed binaries match the release source commit", version["data"]["repoid"].strip() == expected_revision)
     status, index = request("GET", "/", auth=auth)
     check("installed GUI cache key matches the build", status == 200 and "plugin-build=" + expected_revision in index)
     status, gui = request("GET", "/js/proxmox-backup-gui.js", auth=auth)
@@ -163,7 +164,7 @@ try:
     start()
     for _ in range(60):
         try:
-            if request("GET", "/api2/json/version")[0] == 200:
+            if request("GET", "/api2/json/version", auth=auth)[0] == 200:
                 break
         except (OSError, urllib.error.URLError):
             pass

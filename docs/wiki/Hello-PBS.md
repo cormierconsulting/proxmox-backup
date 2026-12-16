@@ -10,6 +10,8 @@ form, lifecycle and bounded action interpreter.
 Use a dedicated Debian 13 amd64/PBS 4.2 test machine. Follow the release's
 `INSTALL.md` and verify `SHA256SUMS`, then install:
 
+[Download the server and signed example packages](https://github.com/cormierconsulting/proxmox-backup/releases/tag/v4.2.15-plugin.1).
+
 ```sh
 apt install ./proxmox-backup-server_4.2.15-1+cormier.plugin1_amd64.deb
 ```

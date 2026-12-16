@@ -37,7 +37,8 @@ Use your normal certificate management for browser trust.
    change the number or checkbox, and save.
 5. Choose **Enable / Disable** to enable the plugin, then **Run Action** and
    **Show my greeting**. PBS displays your configured greeting.
-6. **History** shows the durable result, actor, operation ID and time. Reloading
+6. **History** shows the durable result, actor and time. API receipts also include
+   the operation ID. Reloading
    PBS retains the plugin, settings, enabled state and bounded operation history.
 
 To demonstrate updates, disable the plugin and install the signed `1.1.0` file

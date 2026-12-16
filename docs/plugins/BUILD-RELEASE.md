@@ -4,6 +4,8 @@ Use a disposable Debian 13 amd64 VM/container, not a serving PBS host. Configure
 the signed Proxmox `devel` and `pbs-no-subscription` Trixie repositories using
 the official archive key. The manual `plugin-release.yml` workflow contains the
 exact repository setup and provides a complete build/installation example.
+PBS requires `/run` on tmpfs. A normally booted Debian VM provides this; for a
+container use `--tmpfs /run:rw,nosuid,nodev,mode=755`, as in the workflow.
 
 ```sh
 git clone --branch codex/plugin-protocol --single-branch https://github.com/cormierconsulting/proxmox-backup.git

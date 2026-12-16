@@ -6,7 +6,9 @@ permissions:
 jobs:
   debian-package:
     runs-on: ubuntu-latest
-    container: debian:13
+    container:
+      image: debian:13
+      options: --tmpfs /run:rw,nosuid,nodev,mode=755
     timeout-minutes: 120
     steps:
       - name: Prepare native Debian tools

@@ -104,6 +104,8 @@ def mutation(method, values, auth, expected=True, suffix=""):
     return result
 
 try:
+    verified = subprocess.run(["dpkg", "--verify", "proxmox-backup-server"], capture_output=True, text=True)
+    check("installed package file checksums", verified.returncode == 0 and not verified.stdout and not verified.stderr)
     password = secrets.token_hex(24)
     subprocess.run(["chpasswd"], input=f"root:{password}\n", text=True, check=True)
     start()
@@ -125,6 +127,8 @@ try:
     check("installed native PBS version endpoint", status == 200 and version["data"]["version"] == "4.2" and version["data"]["release"] == "15")
     expected_revision = json.loads((release / "build-provenance.json").read_text())["source_commit"]
     check("installed binaries match the release source commit", version["data"]["repoid"].strip() == expected_revision)
+    packaging_revision = json.loads((release / "build-provenance.json").read_text())["packaging_commit"]
+    check("installed package matches the packaging recipe commit", Path("/usr/share/doc/proxmox-backup/plugin-protocol/PACKAGING-COMMIT").read_text().strip() == packaging_revision)
     status, index = request("GET", "/", auth=auth)
     check("installed GUI cache key matches the build", status == 200 and "plugin-build=" + expected_revision in index)
     status, gui = request("GET", "/js/proxmox-backup-gui.js", auth=auth)
@@ -206,5 +210,6 @@ except Exception as error:
 finally:
     stop()
     report["source_commit"] = json.loads((release / "build-provenance.json").read_text())["source_commit"]
+    report["packaging_commit"] = json.loads((release / "build-provenance.json").read_text())["packaging_commit"]
     (release / "installation-test-report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"Installed PBS lifecycle validation: {report['status']} ({len(report['checks'])} checks)")

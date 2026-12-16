@@ -26,6 +26,11 @@ manager/debug binaries and complete GUI with the fork build, recalculates native
 dependencies, updates package checksums/version, and includes protocol docs. It
 does not rebuild unrelated vendor clients, firmware or documentation assets.
 `BUILD-DEPENDENCIES.txt` records the native package versions used.
+`build-provenance.json` records `source_commit` for the binaries/GUI and
+`packaging_commit` for the package recipe. They normally match. A packaging-only
+revision may reuse the same reviewed binaries with `REPOID` set to their source
+SHA and `PBS_PACKAGING_COMMIT` set to the recipe SHA, after verifying that Rust
+sources, Cargo manifests and `www` are unchanged between those commits.
 
 Only in the disposable test environment, install and run qualification:
 
@@ -46,6 +51,7 @@ configured. It does not disable TLS checks.
 
 Publish a candidate only when `installation-test-report.json` says `passed`,
 its source SHA matches `build-provenance.json` and the native version response,
+its packaging SHA matches the installed `PACKAGING-COMMIT` file,
 and relevant code/security reviews and CI pass. Upload only `/release` files;
 never upload private signing keys. Preserve the same external signing key for
 compatible updates. The manual workflow's ephemeral key is suitable for its

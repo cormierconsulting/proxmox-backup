@@ -9,6 +9,8 @@ cd "$root"
 revision=${REPOID:-$(git rev-parse HEAD)}
 [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo 'REPOID must be the exact source commit SHA' >&2; exit 1; }
 export REPOID="$revision"
+packaging_revision=${PBS_PACKAGING_COMMIT:-$revision}
+[[ "$packaging_revision" =~ ^[0-9a-f]{40}$ ]] || { echo 'PBS_PACKAGING_COMMIT must be the exact packaging source SHA' >&2; exit 1; }
 version=4.2.15-1+cormier.plugin1
 out=${PBS_RELEASE_DIR:-/release}
 mkdir -p "$out"
@@ -61,13 +63,25 @@ cd "$stage"
 mkdir -p package/usr/share/doc/proxmox-backup/plugin-protocol
 cp "$root"/docs/wiki/*.md package/usr/share/doc/proxmox-backup/plugin-protocol/
 printf '%s\n' "$revision" > package/usr/share/doc/proxmox-backup/plugin-protocol/SOURCE-COMMIT
-(cd package && find usr etc -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
+printf '%s\n' "$packaging_revision" > package/usr/share/doc/proxmox-backup/plugin-protocol/PACKAGING-COMMIT
+# dpkg's control format needs literal path names, not md5sum's backslash escaping.
+python3 - "$stage/package" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+files = sorted(path for base in ('usr', 'etc') for path in (root/base).rglob('*') if path.is_file() and not path.is_symlink())
+with (root/'DEBIAN/md5sums').open('w') as output:
+    for path in files:
+        relative = str(path.relative_to(root))
+        if '\n' in relative or '\r' in relative:
+            raise SystemExit('A package path cannot be represented in dpkg md5sums')
+        output.write(hashlib.md5(path.read_bytes()).hexdigest() + '  ' + relative + '\n')
+PY
 dpkg-deb --root-owner-group --build package "$out/proxmox-backup-server_${version}_amd64.deb"
 signing=${PBS_PLUGIN_SIGNING_KEY:?Set PBS_PLUGIN_SIGNING_KEY to an external Ed25519 private key}
 python3 "$root/scripts/sign-plugin.py" "$root/plugins/hello-pbs/manifest.json" "$signing" "$out/hello-pbs-1.0.0.pbsplugin.json" > "$out/PUBLISHER-SHA256.txt"
 python3 "$root/scripts/sign-plugin.py" "$root/plugins/hello-pbs/manifest.json" "$signing" "$out/hello-pbs-1.1.0.pbsplugin.json" --version 1.1.0 > /dev/null
 cp "$root/docs/plugins/INSTALL-DEMO.md" "$out/INSTALL.md"
-printf '{"source_commit":"%s","package_version":"%s","protocol":"1.0","architecture":"amd64","distribution":"debian-13"}\n' "$revision" "$version" > "$out/build-provenance.json"
+printf '{"source_commit":"%s","packaging_commit":"%s","package_version":"%s","protocol":"1.0","architecture":"amd64","distribution":"debian-13"}\n' "$revision" "$packaging_revision" "$version" > "$out/build-provenance.json"
 dpkg-query -W -f='${Package}\t${Version}\n' > "$out/BUILD-DEPENDENCIES.txt"
 (cd "$out" && sha256sum *.deb *.pbsplugin.json PUBLISHER-SHA256.txt INSTALL.md build-provenance.json BUILD-DEPENDENCIES.txt > SHA256SUMS)
 chmod 644 "$out"/*

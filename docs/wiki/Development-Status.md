@@ -20,8 +20,10 @@ fingerprint, checksums, build/dependency provenance and an installed-server repo
 
 A candidate is publishable only when its native build succeeds, its installed
 HTTPS API passes `scripts/test-plugin-install.py`, and the report's source SHA
-matches the installed `/version` response. The report records signature tamper,
-wrong publisher, missing capability approval, native authentication/CSRF,
+matches the installed `/version` response.
+The package must also pass `dpkg --verify`; packaging-only recipe revisions are
+recorded independently in `packaging_commit` and the installed `PACKAGING-COMMIT`.
+The report records signature tamper, wrong publisher, missing capability approval, native authentication/CSRF,
 audit-only access, typed settings, disabled actions, replay, concurrency conflicts,
 restart persistence, signed update, rollback and retained configuration.
 

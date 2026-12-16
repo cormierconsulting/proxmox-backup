@@ -34,7 +34,8 @@ jobs:
         shell: bash
         run: |
           apt-get install -y /release/*.deb
-          PBS_LAB_HOST="$(hostname)" python3 scripts/test-plugin-install.py
+          touch /etc/pbs-plugin-lab
+          PBS_PLUGIN_LAB=1 PBS_LAB_HOST="$(hostname)" python3 scripts/test-plugin-install.py
           cd /release
           sha256sum installation-test-report.json >> SHA256SUMS
       - name: Upload deployable candidate and qualification evidence

@@ -15,6 +15,11 @@ import urllib.parse
 import urllib.request
 
 release = Path(os.environ.get("PBS_RELEASE_DIR", "/release"))
+if os.environ.get("PBS_PLUGIN_LAB") != "1" or not Path("/etc/pbs-plugin-lab").is_file():
+    raise SystemExit("This test requires PBS_PLUGIN_LAB=1 and an /etc/pbs-plugin-lab marker in a disposable root")
+datastores = Path("/etc/proxmox-backup/datastore.cfg")
+if datastores.exists() and any(line.strip() and not line.lstrip().startswith("#") for line in datastores.read_text().splitlines()):
+    raise SystemExit("Refusing qualification on a root with configured backup datastores")
 report = {"checks": [], "status": "running"}
 processes = []
 logs = []

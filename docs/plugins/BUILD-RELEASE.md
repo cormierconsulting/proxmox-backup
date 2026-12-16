@@ -29,7 +29,8 @@ Only in the disposable test environment, install and run qualification:
 
 ```sh
 apt-get install -y /release/*.deb
-PBS_LAB_HOST="$(hostname)" python3 scripts/test-plugin-install.py
+touch /etc/pbs-plugin-lab
+PBS_PLUGIN_LAB=1 PBS_LAB_HOST="$(hostname)" python3 scripts/test-plugin-install.py
 cd /release
 sha256sum installation-test-report.json >> SHA256SUMS
 ```
@@ -38,7 +39,8 @@ The test creates temporary lab users/passwords, starts the installed daemons,
 tests native TLS/authentication and the package lifecycle, restarts the daemons,
 then stops them. Supply a lab hostname resolving to the machine and matching its
 generated PBS certificate. The test is intended for a fresh isolated root/container
-and must not be run on an existing serving host. It does not disable TLS checks.
+and refuses to run without the explicit lab marker/flag or when datastores are
+configured. It does not disable TLS checks.
 
 Publish a candidate only when `installation-test-report.json` says `passed`,
 its source SHA matches `build-provenance.json` and the native version response,

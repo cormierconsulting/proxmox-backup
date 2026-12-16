@@ -3,6 +3,7 @@ use std::env;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=REPOID");
     let repoid = match env::var("REPOID") {
         Ok(repoid) => repoid,
         Err(_) => match Command::new("git").args(["rev-parse", "HEAD"]).output() {

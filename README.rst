@@ -1,3 +1,11 @@
+Standardized plugin integration (development fork)
+==================================================
+
+This fork implements signed declarative plugins managed from PBS. See ``docs/plugins/README.md``
+and the reviewed wiki source in ``docs/wiki/`` for protocol 1.0, the Hello PBS example, PBSGui
+requirements and release qualification. See ``docs/plugins/INSTALL-DEMO.md`` for
+installation of the deployable Debian package and signed example plugin.
+
 
 Build & Release Notes
 *********************

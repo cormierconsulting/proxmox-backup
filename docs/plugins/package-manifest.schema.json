@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PBS Plugin Protocol 1.0 declarative manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "id", "name", "version", "description", "runtime", "capabilities", "configuration", "actions"],
+  "properties": {
+    "protocol": {"const": "1.0"},
+    "runtime": {"const": "declarative"},
+    "id": {"type": "string", "minLength": 3, "maxLength": 80, "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?![\\s\\S])"},
+    "name": {"$ref": "#/$defs/text", "maxLength": 120},
+    "version": {"type": "string", "maxLength": 64, "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"},
+    "description": {"$ref": "#/$defs/text", "maxLength": 1000},
+    "capabilities": {"const": ["ui.message"]},
+    "configuration": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/field"}},
+    "actions": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/action"}}
+  },
+  "$defs": {
+    "identifier": {"type": "string", "minLength": 1, "maxLength": 48, "pattern": "^[a-z0-9_]+(?![\\s\\S])", "not": {"enum": ["__proto__", "prototype", "constructor"]}},
+    "text": {"type": "string", "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},
+    "field": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "label", "kind", "default"],
+      "properties": {
+        "id": {"$ref": "#/$defs/identifier"},
+        "label": {"$ref": "#/$defs/text", "maxLength": 80},
+        "kind": {"enum": ["string", "boolean", "integer", "enum"]},
+        "default": {},
+        "choices": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"$ref": "#/$defs/text", "maxLength": 80}}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "string"}}}, "then": {"properties": {"default": {"type": "string", "maxLength": 256, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])"}}}},
+        {"if": {"properties": {"kind": {"const": "boolean"}}}, "then": {"properties": {"default": {"type": "boolean"}}}},
+        {"if": {"properties": {"kind": {"const": "integer"}}}, "then": {"properties": {"default": {"type": "integer", "minimum": -1000000, "maximum": 1000000}}}},
+        {"if": {"properties": {"kind": {"const": "enum"}}}, "then": {"required": ["choices"], "properties": {"choices": {"minItems": 1}, "default": {"type": "string"}}}, "else": {"properties": {"choices": {"maxItems": 0}}}}
+      ]
+    },
+    "action": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "label", "operation", "template"],
+      "properties": {
+        "id": {"$ref": "#/$defs/identifier"}, "label": {"$ref": "#/$defs/text", "maxLength": 80},
+        "operation": {"const": "ui.message"}, "template": {"$ref": "#/$defs/text", "maxLength": 4096}
+      }
+    }
+  }
+}

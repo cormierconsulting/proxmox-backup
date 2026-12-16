@@ -61,6 +61,8 @@ JSSRC=							\
 	panel/PrunePanel.js				\
 	config/UserView.js				\
 	config/TokenView.js				\
+	config/PluginManager.js			\
+	config/PluginView.js				\
 	config/RemoteView.js				\
 	config/TrafficControlView.js			\
 	config/ACLView.js				\

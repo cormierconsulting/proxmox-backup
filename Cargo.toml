@@ -38,6 +38,7 @@ members = [
     "pbs-pxar-fuse",
     "pbs-tape",
     "pbs-tools",
+    "pbs-plugin-protocol",
 
     "proxmox-backup-banner",
     "proxmox-backup-client",
@@ -259,6 +260,7 @@ proxmox-time.workspace = true
 proxmox-upgrade-checks.workspace = true
 proxmox-uuid.workspace = true
 proxmox-worker-task.workspace = true
+pbs-plugin-protocol = { path = "pbs-plugin-protocol" }
 pbs-api-types.workspace = true
 
 # in their respective repo

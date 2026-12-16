@@ -51,6 +51,12 @@ Ext.define('PBS.store.NavigationStore', {
                         leaf: true,
                     },
                     {
+                        text: gettext('Plugins'),
+                        iconCls: 'fa fa-plug',
+                        path: 'pbsPluginView',
+                        leaf: true,
+                    },
+                    {
                         text: gettext('Remotes'),
                         iconCls: 'fa fa-server',
                         path: 'pbsRemoteView',

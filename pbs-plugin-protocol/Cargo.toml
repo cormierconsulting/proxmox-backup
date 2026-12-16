@@ -1,0 +1,11 @@
+[package]
+name = "pbs-plugin-protocol"
+version = "1.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+url = "2"
+serde_json = "1"

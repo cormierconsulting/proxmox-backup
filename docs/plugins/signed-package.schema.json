@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PBS Plugin Protocol 1.0 signed envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["payload", "public_key", "signature"],
+  "properties": {
+    "payload": {"type": "string", "maxLength": 32768},
+    "public_key": {"type": "string", "pattern": "^[0-9a-fA-F]{64}(?![\\s\\S])"},
+    "signature": {"type": "string", "pattern": "^[0-9a-fA-F]{128}(?![\\s\\S])"}
+  }
+}

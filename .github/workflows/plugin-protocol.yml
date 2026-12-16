@@ -1,0 +1,35 @@
+name: Plugin protocol foundation
+on:
+  push:
+    branches: [codex/plugin-protocol]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - name: Test the portable contract outside Debian workspace configuration
+        shell: bash
+        run: |
+          work=$(mktemp -d)
+          cp -r pbs-plugin-protocol "$work/"
+          cp -r plugins "$work/"
+          mkdir -p "$work/docs" "$work/tests" "$work/src/api2/config"
+          cp -r docs/plugins "$work/docs/"
+          cp -r tests/plugin-protocol-conformance tests/plugin-api-smoke "$work/tests/"
+          cp src/api2/config/plugins.rs "$work/src/api2/config/"
+          cp src/api2/config/plugin_packages.rs "$work/src/api2/config/"
+          cd "$work"
+          cargo test --manifest-path pbs-plugin-protocol/Cargo.toml
+          cargo test --manifest-path tests/plugin-protocol-conformance/Cargo.toml
+          cargo test --manifest-path tests/plugin-api-smoke/Cargo.toml
+      - name: Check native UI syntax
+        run: |
+          node --check www/config/PluginView.js
+          node --check www/config/PluginManager.js
+          node --check www/NavigationTree.js
+          node --test tests/plugin-ui.test.cjs tests/plugin-schema.test.cjs tests/plugin-manager.test.cjs

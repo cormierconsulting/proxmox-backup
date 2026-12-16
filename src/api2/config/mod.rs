@@ -13,6 +13,7 @@ pub mod encryption_keys;
 pub mod media_pool;
 pub mod metrics;
 pub mod notifications;
+pub mod plugin_packages;
 pub mod plugins;
 pub mod prune;
 pub mod remote;
@@ -34,6 +35,7 @@ const SUBDIRS: SubdirMap = &sorted!([
     ("media-pool", &media_pool::ROUTER),
     ("metrics", &metrics::ROUTER),
     ("notifications", &notifications::ROUTER),
+    ("plugin-packages", &plugin_packages::ROUTER),
     ("plugins", &plugins::ROUTER),
     ("prune", &prune::ROUTER),
     ("remote", &remote::ROUTER),

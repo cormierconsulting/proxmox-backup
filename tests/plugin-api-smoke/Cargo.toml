@@ -10,6 +10,7 @@ publish = false
 anyhow = "1"
 serde_json = "1"
 hex = "0.4"
+openssl = "0.10"
 pbs-plugin-protocol = { path = "../../pbs-plugin-protocol" }
 proxmox-schema = { git = "https://git.proxmox.com/git/proxmox.git", rev = "9ddfe3b725fad7ee4504813be8de14013d9013b4", features = ["api-macro"] }
 proxmox-router = { git = "https://git.proxmox.com/git/proxmox.git", rev = "9ddfe3b725fad7ee4504813be8de14013d9013b4", default-features = false }

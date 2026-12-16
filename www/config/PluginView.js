@@ -1,6 +1,6 @@
-Ext.define('PBS.config.PluginView', {
+Ext.define('PBS.config.LegacyPluginView', {
     extend: 'Ext.grid.Panel',
-    xtype: 'pbsPluginView',
+    xtype: 'pbsLegacyPluginView',
     title: gettext('Plugins'),
     store: { fields: ['id', 'name', 'version', 'state', 'endpoint', 'certificate_sha256', 'manifest'] },
     controller: {

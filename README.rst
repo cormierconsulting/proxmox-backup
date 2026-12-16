@@ -1,10 +1,10 @@
 Standardized plugin integration (development fork)
 ==================================================
 
-This fork begins a PBS-managed integration system. See ``docs/plugins/README.md``
-and the reviewed wiki source in ``docs/wiki/`` for the draft protocol, PBSGui
-requirements and current implementation limits. Descriptor registration and
-configuration are implemented; agent installation and execution remain planned.
+This fork implements signed declarative plugins managed from PBS. See ``docs/plugins/README.md``
+and the reviewed wiki source in ``docs/wiki/`` for protocol 1.0, the Hello PBS example, PBSGui
+requirements and release qualification. See ``docs/plugins/INSTALL-DEMO.md`` for
+installation of the deployable Debian package and signed example plugin.
 
 
 Build & Release Notes

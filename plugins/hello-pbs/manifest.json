@@ -1,0 +1,18 @@
+{
+  "protocol": "1.0",
+  "id": "com.cormierconsulting.hello-pbs",
+  "name": "Hello PBS",
+  "version": "1.0.0",
+  "description": "A small show-and-tell plugin: configure a greeting, enable the plugin and run its action directly from PBS.",
+  "runtime": "declarative",
+  "capabilities": ["ui.message"],
+  "configuration": [
+    {"id": "name", "label": "Your name", "kind": "string", "default": "World"},
+    {"id": "greeting", "label": "Greeting", "kind": "enum", "default": "Hello", "choices": ["Hello", "Bonjour", "Hola"]},
+    {"id": "number", "label": "Favorite number", "kind": "integer", "default": 42},
+    {"id": "enthusiastic", "label": "Feeling enthusiastic", "kind": "boolean", "default": true}
+  ],
+  "actions": [
+    {"id": "hello", "label": "Show my greeting", "operation": "ui.message", "template": "{{greeting}}, {{name}}! This message came from your installed Hello PBS plugin. Favorite number: {{number}}. Feeling enthusiastic: {{enthusiastic}}."}
+  ]
+}

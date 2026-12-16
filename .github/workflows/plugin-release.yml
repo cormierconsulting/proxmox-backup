@@ -1,0 +1,45 @@
+name: Build deployable PBS plugin demonstration
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  debian-package:
+    runs-on: ubuntu-latest
+    container: debian:13
+    timeout-minutes: 120
+    steps:
+      - name: Prepare native Debian tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Configure signed Proxmox repositories
+        shell: bash
+        run: |
+          curl -fsSL https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg -o /usr/share/keyrings/proxmox-archive-keyring.gpg
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/proxmox-archive-keyring.gpg] https://download.proxmox.com/debian/devel trixie main' 'deb [signed-by=/usr/share/keyrings/proxmox-archive-keyring.gpg] https://download.proxmox.com/debian/pbs trixie pbs-no-subscription' > /etc/apt/sources.list.d/proxmox.list
+          printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+          chmod +x /usr/sbin/policy-rc.d
+          PBS_BUILD_SOURCE="$GITHUB_WORKSPACE" bash scripts/prepare-plugin-build.sh
+      - name: Build native server and signed example artifacts
+        shell: bash
+        run: |
+          umask 077
+          openssl genpkey -algorithm ED25519 -out "$RUNNER_TEMP/demo-key.pem"
+          PBS_PLUGIN_SIGNING_KEY="$RUNNER_TEMP/demo-key.pem" bash scripts/build-plugin-release.sh
+      - name: Install and qualify the package in this disposable container
+        shell: bash
+        run: |
+          apt-get install -y /release/*.deb
+          PBS_LAB_HOST="$(hostname)" python3 scripts/test-plugin-install.py
+          cd /release
+          sha256sum installation-test-report.json >> SHA256SUMS
+      - name: Upload deployable candidate and qualification evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pbs-plugin-demo-debian13-amd64
+          path: /release/*
+          if-no-files-found: error

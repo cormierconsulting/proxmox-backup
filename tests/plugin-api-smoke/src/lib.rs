@@ -1,7 +1,6 @@
 //! Compile the production API module against real Proxmox router/schema macros.
-//! Storage, hashing and privilege constants are stubs: this is not a PBS integration test.
+//! Storage and privilege constants are stubs; cryptographic verification is real.
 #![allow(dead_code)]
-extern crate self as openssl;
 extern crate self as pbs_api_types;
 extern crate self as pbs_config;
 extern crate self as proxmox_product_config;
@@ -12,11 +11,6 @@ pub const PRIV_SYS_MODIFY: u64 = 2;
 pub mod fs {
     pub fn file_read_optional_string(_: &str) -> Result<Option<String>, anyhow::Error> {
         Ok(None)
-    }
-}
-pub mod sha {
-    pub fn sha256(_: &[u8]) -> [u8; 32] {
-        [0; 32]
     }
 }
 pub fn open_backup_lockfile(
@@ -36,6 +30,8 @@ pub fn replace_privileged_config(_: &str, _: &[u8]) -> Result<(), anyhow::Error>
     Ok(())
 }
 
+#[path = "../../../src/api2/config/plugin_packages.rs"]
+mod plugin_packages;
 #[path = "../../../src/api2/config/plugins.rs"]
 mod plugins;
 
@@ -65,6 +61,18 @@ mod tests {
             &plugins::API_METHOD_REGISTER_PLUGIN,
             &plugins::API_METHOD_REMOVE_PLUGIN,
         ] {
+            assert!(matches!(
+                method.access.permission,
+                proxmox_router::Permission::Privilege(_, PRIV_SYS_MODIFY, false)
+            ));
+        }
+        for method in [
+            &plugin_packages::API_METHOD_INSTALL_PACKAGE,
+            &plugin_packages::API_METHOD_CHANGE_PACKAGE,
+            &plugin_packages::API_METHOD_UNINSTALL_PACKAGE,
+            &plugin_packages::API_METHOD_RUN_ACTION,
+        ] {
+            assert!(method.protected);
             assert!(matches!(
                 method.access.permission,
                 proxmox_router::Permission::Privilege(_, PRIV_SYS_MODIFY, false)

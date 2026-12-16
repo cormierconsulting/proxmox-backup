@@ -1,4 +1,6 @@
 - [Home](Home)
+- [Protocol 1.0](Plugin-Protocol-1.0)
+- [Hello PBS installation](Hello-PBS)
 - [Protocol](Plugin-Protocol)
 - [Management UI and API](Plugin-Management)
 - [PBSGui requirements](PBSGui-Requirements)

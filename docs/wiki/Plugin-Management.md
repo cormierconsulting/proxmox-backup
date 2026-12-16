@@ -1,38 +1,31 @@
-# Management from PBS
+# Plugin management from PBS
 
-## Implemented UI
+Open **Configuration > Plugins > Installed Plugins**. This native PBS page
+manages protocol 1.0 signed declarative packages:
 
-Open **Configuration > Plugins**. Install Descriptor accepts manifest JSON,
-an agent HTTPS origin and a certificate SHA-256 pin. Configure changes the origin
-and pin. Remove deletes the registration only. Refresh reloads configuration.
-All entries explicitly show `registered`; there is no activation control yet.
-This initial form is intended for developers. Catalog selection and schema-driven
-plugin configuration replace manual JSON in the installation milestone.
+- **Install / Update:** choose a `.pbsplugin.json` file, independently confirm
+  the publisher's SHA-256 fingerprint and approve `ui.message`. New plugins start
+  disabled. Updates require a disabled plugin and the same publisher key.
+- **Configure:** native string, integer, boolean and enum controls generated
+  from the manifest. Disable before changing settings.
+- **Enable / Disable:** controls action availability.
+- **Run Action:** choose a declared action and display its escaped text result.
+- **History:** the last eight durable action receipts, including actor and time.
+- **Rollback:** restore the preceding verified version while disabled.
+- **Remove:** uninstall while disabled; configuration is retained unless the
+  operator explicitly clears the retention checkbox.
 
-The first example is `docs/plugins/examples/pbsgui.json`. Its capabilities
-describe the planned adapter. No requests are sent to the registered endpoint.
+The [Hello PBS guide](Hello-PBS) walks through the full demonstration.
+The [protocol specification](Plugin-Protocol-1.0) documents all fields, limits,
+permissions and API methods at `/api2/json/config/plugin-packages`.
 
-## Implemented API
+Persistence uses `/etc/proxmox-backup/plugin-packages.json`, native privileged
+atomic writes, an exclusive lock and required SHA-256 concurrency digests. No
+secrets or executable payloads are accepted by this runtime.
 
-All routes are under `/api2/json/config/plugins`, authenticated through PBS.
+## Legacy agent inventory
 
-| Method | Permission | Parameters / response |
-| --- | --- | --- |
-| GET | Sys.Audit on `/` | Registered descriptors in `data`, SHA-256 `digest` |
-| POST | Sys.Modify on `/`, protected | `registration` JSON string, required `digest`, `replace` boolean (default false) |
-| DELETE | Sys.Modify on `/`, protected | `id`, required `digest` |
-
-Read the current digest before every mutation. Updates reject stale digests,
-duplicate installs, nonexistent replacement targets and malformed descriptors.
-POST with `replace=true` updates a registration; it does not deploy software.
-Maximum 128 registrations. Storage is `/etc/proxmox-backup/plugins.json`, using
-PBS privileged atomic configuration replacement, a dedicated lock file and no
-credentials. Include this file in PBS configuration backups.
-
-## Planned UI
-
-Catalog with publisher/signature/compatibility details; installation and upgrade
-tasks; agent enrollment and certificate rotation; schema-rendered configuration;
-job and schedule management; restore wizard; capability approval; health, logs,
-notifications and plugin version history. Use native PBS components and routes,
-not embedded untrusted plugin HTML or cross-origin administrator sessions.
+The separate **Legacy Agent Descriptors** tab preserves the original protocol
+0.1 inventory at `/api2/json/config/plugins`. Its entries remain `registered`.
+It does not deploy Windows services, enroll agents or dispatch agent operations.
+Do not confuse that experimental inventory with an enabled protocol 1.0 plugin.

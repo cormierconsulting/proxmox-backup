@@ -1,0 +1,67 @@
+#!/bin/bash
+# Native Debian 13 build; use a disposable builder with the documented Proxmox dependencies.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_LTO=false
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+revision=${REPOID:-$(git rev-parse HEAD)}
+export REPOID="$revision"
+version=4.2.15-1+cormier.plugin1
+out=${PBS_RELEASE_DIR:-/release}
+mkdir -p "$out"
+cargo build --offline --release --bin proxmox-backup-api --bin proxmox-backup-proxy --bin proxmox-backup-manager --bin proxmox-backup-debug
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+cd "$stage"
+apt-get download proxmox-backup-server=4.2.15-1
+dpkg-deb --raw-extract proxmox-backup-server_4.2.15-1_amd64.deb package
+for binary in proxmox-backup-api proxmox-backup-proxy; do
+    install -m755 "$root/target/release/$binary" "package/usr/lib/x86_64-linux-gnu/proxmox-backup/$binary"
+done
+for binary in proxmox-backup-manager proxmox-backup-debug; do
+    install -m755 "$root/target/release/$binary" "package/usr/sbin/$binary"
+done
+# Retain the vendor's generated help index; rebuild every GUI source in Makefile order.
+python3 - "$root" "$stage/package" <<'PY'
+import pathlib, subprocess, sys
+root, package = map(pathlib.Path, sys.argv[1:])
+gui = package / 'usr/share/javascript/proxmox-backup/js/proxmox-backup-gui.js'
+original = gui.read_text()
+marker = original.index("Ext.define(")
+help_index = original[:marker]
+sources = subprocess.check_output(['make', '-s', '-C', str(root/'www'), '--eval=print-jssrc: ; @echo $(JSSRC)', 'print-jssrc'], text=True).split()
+gui.write_text(help_index + '\n' + '\n'.join((root/'www'/source).read_text() for source in sources))
+PY
+sed -i "s/^Version: .*/Version: $version/" package/DEBIAN/control
+cd "$root"
+dependencies=$(dpkg-shlibdeps -O -e"$stage/package/usr/lib/x86_64-linux-gnu/proxmox-backup/proxmox-backup-api" -e"$stage/package/usr/lib/x86_64-linux-gnu/proxmox-backup/proxmox-backup-proxy" -e"$stage/package/usr/sbin/proxmox-backup-manager" -e"$stage/package/usr/sbin/proxmox-backup-debug" | sed -n 's/^shlibs:Depends=//p')
+python3 - "$stage/package/DEBIAN/control" "$dependencies" <<'PY'
+import pathlib, re, sys
+control = pathlib.Path(sys.argv[1])
+text = control.read_text()
+def update(match):
+    original = re.sub(r'\n[ \t]+', ' ', match.group(1)).strip()
+    dependencies = dict.fromkeys(item.strip() for item in (original + ', ' + sys.argv[2]).split(',') if item.strip())
+    return 'Depends: ' + ', '.join(dependencies)
+text, count = re.subn(r'^Depends:([^\n]*(?:\n[ \t]+[^\n]*)*)', update, text, flags=re.M)
+if count != 1:
+    raise SystemExit('Could not update native runtime dependencies')
+control.write_text(text.rstrip('\n') + '\nX-Cormier-Plugin-Protocol: 1.0\n')
+PY
+cd "$stage"
+mkdir -p package/usr/share/doc/proxmox-backup/plugin-protocol
+cp "$root"/docs/wiki/*.md package/usr/share/doc/proxmox-backup/plugin-protocol/
+printf '%s\n' "$revision" > package/usr/share/doc/proxmox-backup/plugin-protocol/SOURCE-COMMIT
+(cd package && find usr etc -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
+dpkg-deb --root-owner-group --build package "$out/proxmox-backup-server_${version}_amd64.deb"
+signing=${PBS_PLUGIN_SIGNING_KEY:?Set PBS_PLUGIN_SIGNING_KEY to an external Ed25519 private key}
+python3 "$root/scripts/sign-plugin.py" "$root/plugins/hello-pbs/manifest.json" "$signing" "$out/hello-pbs-1.0.0.pbsplugin.json" > "$out/PUBLISHER-SHA256.txt"
+python3 "$root/scripts/sign-plugin.py" "$root/plugins/hello-pbs/manifest.json" "$signing" "$out/hello-pbs-1.1.0.pbsplugin.json" --version 1.1.0 > /dev/null
+cp "$root/docs/plugins/INSTALL-DEMO.md" "$out/INSTALL.md"
+printf '{"source_commit":"%s","package_version":"%s","protocol":"1.0","architecture":"amd64","distribution":"debian-13"}\n' "$revision" "$version" > "$out/build-provenance.json"
+dpkg-query -W -f='${Package}\t${Version}\n' > "$out/BUILD-DEPENDENCIES.txt"
+(cd "$out" && sha256sum *.deb *.pbsplugin.json PUBLISHER-SHA256.txt INSTALL.md build-provenance.json BUILD-DEPENDENCIES.txt > SHA256SUMS)
+chmod 644 "$out"/*
+echo "Release artifacts: $out"

@@ -2,6 +2,7 @@
 use anyhow::{Error, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+pub mod package;
 
 pub const PROTOCOL_VERSION: &str = "0.1";
 pub const CAPABILITIES: &[&str] = &[

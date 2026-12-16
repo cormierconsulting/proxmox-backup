@@ -47,6 +47,11 @@ version while disabled. **Remove** uninstalls a disabled plugin and retains its
 settings for reinstallation. No backup datastore permissions are granted by
 this plugin; its sole capability is rendering a text result.
 
+When reinstalling after removal, **Discard retained settings** in the install
+dialog starts from package defaults. Use this explicit option if a new package's
+configuration schema is incompatible with old retained settings. It cannot reset
+an installed plugin; remove the disabled plugin first.
+
 ## What this protocol supports
 
 Protocol 1.0 is the complete signed **declarative plugin** profile: packages,

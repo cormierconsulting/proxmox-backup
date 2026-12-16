@@ -271,6 +271,7 @@ impl Registry {
         package: SignedPackage,
         publisher: String,
         grants: &[String],
+        reset_configuration: bool,
     ) -> Result<(), Error> {
         let manifest = package.manifest()?;
         ensure!(
@@ -282,6 +283,7 @@ impl Registry {
             "invalid publisher fingerprint"
         );
         if let Some(current) = self.plugins.get_mut(&manifest.id) {
+            ensure!(!reset_configuration, "configuration reset applies only to an uninstalled plugin");
             ensure!(!current.enabled, "disable the plugin before updating");
             ensure!(
                 current.publisher == publisher
@@ -300,12 +302,16 @@ impl Registry {
             current.receipts.clear();
         } else {
             ensure!(self.plugins.len() < 32, "plugin limit reached");
-            let config = self
-                .retained_configuration
-                .get(&manifest.id)
-                .cloned()
-                .unwrap_or_else(|| manifest.defaults());
+            let config = if reset_configuration {
+                manifest.defaults()
+            } else {
+                self.retained_configuration
+                    .get(&manifest.id)
+                    .cloned()
+                    .unwrap_or_else(|| manifest.defaults())
+            };
             manifest.validate_config(&config)?;
+            self.retained_configuration.remove(&manifest.id);
             self.plugins.insert(
                 manifest.id,
                 Installed {
@@ -454,7 +460,7 @@ mod tests {
     const OP: &str = "0123456789abcdef0123456789abcdef";
     fn registry() -> Registry {
         let mut r = Registry::default();
-        r.install_verified(package("1.0.0"), "c".repeat(64), &["ui.message".into()])
+        r.install_verified(package("1.0.0"), "c".repeat(64), &["ui.message".into()], false)
             .unwrap();
         r
     }
@@ -476,13 +482,13 @@ mod tests {
         assert!(r.change(ID, "configure", Some(config.clone())).is_err());
         assert!(r.remove(ID).is_err());
         r.change(ID, "disable", None).unwrap();
-        r.install_verified(package("1.1.0"), "c".repeat(64), &["ui.message".into()])
+        r.install_verified(package("1.1.0"), "c".repeat(64), &["ui.message".into()], false)
             .unwrap();
         assert_eq!(r.plugins[ID].package.manifest().unwrap().version, "1.1.0");
         r.change(ID, "rollback", None).unwrap();
         assert_eq!(r.plugins[ID].package.manifest().unwrap().version, "1.0.0");
         r.remove(ID).unwrap();
-        r.install_verified(package("1.0.0"), "c".repeat(64), &["ui.message".into()])
+        r.install_verified(package("1.0.0"), "c".repeat(64), &["ui.message".into()], false)
             .unwrap();
         assert_eq!(r.plugins[ID].configuration, config);
         assert!(!r.plugins[ID].enabled);
@@ -491,7 +497,7 @@ mod tests {
     fn reject_unknown_operations_types_keys_downgrades_and_unapproved_grants() {
         let mut r = Registry::default();
         assert!(
-            r.install_verified(package("1.0.0"), "c".repeat(64), &[])
+            r.install_verified(package("1.0.0"), "c".repeat(64), &[], false)
                 .is_err()
         );
         let mut r = registry();
@@ -500,11 +506,11 @@ mod tests {
         assert!(r.change(ID, "configure", Some(invalid)).is_err());
         assert!(r.change(ID, "delete_backups", None).is_err());
         assert!(
-            r.install_verified(package("0.9.0"), "c".repeat(64), &["ui.message".into()])
+            r.install_verified(package("0.9.0"), "c".repeat(64), &["ui.message".into()], false)
                 .is_err()
         );
         assert!(
-            r.install_verified(package("1.1.0"), "d".repeat(64), &["ui.message".into()])
+            r.install_verified(package("1.1.0"), "d".repeat(64), &["ui.message".into()], false)
                 .is_err()
         );
         let mut invalid: Value = serde_json::from_str(&package("1.0.0").payload).unwrap();
@@ -552,6 +558,28 @@ mod tests {
         assert!(r.remove(ID).is_err());
         r.uninstall(ID, false).unwrap();
         assert!(!r.plugins.contains_key(ID));
+        assert!(!r.retained_configuration.contains_key(ID));
+    }
+
+    #[test]
+    fn explicit_install_reset_recovers_from_incompatible_retained_settings() {
+        let mut r = registry();
+        let mut changed = package("2.0.0");
+        let mut manifest: Value = serde_json::from_str(&changed.payload).unwrap();
+        manifest["configuration"][0]["id"] = "new_name".into();
+        manifest["actions"][0]["template"] = "Hello {{new_name}}".into();
+        changed.payload = serde_json::to_string(&manifest).unwrap();
+        assert!(r.install_verified(changed.clone(), "c".repeat(64), &["ui.message".into()], true).is_err());
+        r.remove(ID).unwrap();
+        assert!(r.install_verified(changed.clone(), "c".repeat(64), &["ui.message".into()], false).is_err());
+        assert!(r.retained_configuration.contains_key(ID));
+        assert!(!r.plugins.contains_key(ID));
+        assert!(r.install_verified(changed.clone(), "c".repeat(64), &[], true).is_err());
+        assert!(r.retained_configuration.contains_key(ID));
+        r.install_verified(changed, "c".repeat(64), &["ui.message".into()], true).unwrap();
+        assert_eq!(r.plugins[ID].configuration["new_name"], "World");
+        assert!(!r.plugins[ID].configuration.contains_key("name"));
+        assert!(!r.plugins[ID].enabled);
         assert!(!r.retained_configuration.contains_key(ID));
     }
 }

@@ -68,6 +68,7 @@ Ext.define('PBS.config.InstalledPluginView', {
                         { xtype: 'textareafield', name: 'package', fieldLabel: gettext('Signed Package'), height: 140, allowBlank: false },
                         { xtype: 'textfield', name: 'publisher', fieldLabel: gettext('Publisher SHA-256'), allowBlank: false, regex: /^[a-f0-9]{64}$/ },
                         { xtype: 'checkbox', name: 'approve', fieldLabel: gettext('Approve Capability'), boxLabel: gettext('ui.message: show a configured text message in PBS') },
+                        { xtype: 'checkbox', name: 'reset', fieldLabel: gettext('Saved Configuration'), boxLabel: gettext('Discard retained settings from a previous uninstall and use package defaults') },
                         { xtype: 'displayfield', value: gettext('New plugins start disabled. Disable an existing plugin before updating it. A publisher key change requires explicit removal and new approval.') },
                     ] }],
                 buttons: [{ text: gettext('Install'), handler: function (button) {
@@ -78,7 +79,7 @@ Ext.define('PBS.config.InstalledPluginView', {
                     button.setDisabled(true);
                     Proxmox.Utils.API2Request({
                         url: '/config/plugin-packages', method: 'POST',
-                        params: { package: values.package, publisher: values.publisher, grants: JSON.stringify(['ui.message']), digest: digest },
+                        params: { package: values.package, publisher: values.publisher, grants: JSON.stringify(['ui.message']), digest: digest, reset_configuration: Boolean(values.reset) },
                         success: function () { win.close(); controller.reload(); },
                         failure: function (response) { if (!win.destroyed) { button.setDisabled(false); Ext.Msg.alert(gettext('Error'), response.htmlStatus); } },
                     });

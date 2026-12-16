@@ -191,6 +191,13 @@ try:
     check("uninstall removes plugin", not listing(auth)["data"])
     mutation("POST", install, auth)
     check("reinstall retains settings and starts disabled", listing(auth)["data"][0]["configuration"] == configuration and listing(auth)["data"][0]["state"] == "disabled")
+    mutation("POST", dict(install, reset_configuration=True), auth, expected=False)
+    check("install reset cannot replace an installed plugin's settings", listing(auth)["data"][0]["configuration"] == configuration)
+    mutation("DELETE", {"id": plugin_id}, auth)
+    mutation("POST", dict(install, reset_configuration=True), auth)
+    defaults = {field["id"]: field["default"] for field in json.loads(envelope["payload"])["configuration"]}
+    fresh = listing(auth)["data"][0]
+    check("explicit reinstall reset discards retained settings and stays disabled", fresh["configuration"] == defaults and fresh["state"] == "disabled")
     report["status"] = "passed"
 except Exception as error:
     report["status"] = "failed"

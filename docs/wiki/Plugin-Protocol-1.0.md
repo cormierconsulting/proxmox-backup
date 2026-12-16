@@ -91,6 +91,11 @@ rollback while disabled. Incompatible schema migrations are rejected by 1.0.
 Removal requires a disabled plugin and retains configuration for reinstallation
 by default. Explicit `forget_configuration=true` discards only that plugin's
 settings and permits removal when retained-configuration capacity is full.
+When reinstalling an uninstalled plugin, explicit `reset_configuration=true`
+discards its retained settings and installs the new manifest's defaults. This
+provides recovery when an old retained schema is incompatible. It is rejected
+for installed plugins; disabled updates must preserve compatible configuration.
+Successful reinstallation consumes the retained entry and frees its slot.
 The package cannot name installation paths or mutate backup data.
 
 Authentication and CSRF use native PBS mechanisms. Read requires `Sys.Audit` on
@@ -105,7 +110,7 @@ Base: `/api2/json/config/plugin-packages`. Responses use native PBS wrappers.
 | Method | Parameters | Result |
 | --- | --- | --- |
 | GET | none | installed metadata, configuration, receipts; current `digest` |
-| POST | `package` envelope JSON string, `publisher` confirmed fingerprint, `grants` JSON array string, `digest` | install/update, disabled |
+| POST | `package` envelope JSON string, `publisher` confirmed fingerprint, `grants` JSON array string, `digest`, optional `reset_configuration` (default false) | install/update, disabled |
 | PUT | `id`, `operation` (`configure`, `enable`, `disable`, `rollback`), optional `configuration` JSON object string, `digest` | lifecycle/configuration change |
 | DELETE | `id`, `digest`, optional `forget_configuration` (default false) | removal, retaining configuration by default |
 | POST `/run` | `id`, `action`, `operation_id`, `digest` | durable completed receipt |

@@ -86,6 +86,7 @@ pub fn list_packages(rpcenv: &mut dyn RpcEnvironment) -> Result<Vec<Value>, Erro
         package: { type: String, max_length: 65536, description: "Signed .pbsplugin.json envelope." },
         publisher: { type: String, max_length: 64, description: "Independently confirmed publisher SHA-256 fingerprint." },
         grants: { type: String, max_length: 1024, description: "Explicitly approved capability array encoded as JSON." },
+        reset_configuration: { type: bool, optional: true, default: false, description: "Explicitly discard retained settings and use defaults when reinstalling an uninstalled plugin." },
         digest: { type: String, max_length: 64, description: "Current registry digest." },
     } },
     access: { permission: &Permission::Privilege(&[], PRIV_SYS_MODIFY, false) },
@@ -96,6 +97,7 @@ pub fn install_package(
     publisher: String,
     grants: String,
     digest: String,
+    reset_configuration: bool,
 ) -> Result<(), Error> {
     ensure!(
         package.len() <= pbs_plugin_protocol::package::MAX_PACKAGE,
@@ -107,7 +109,7 @@ pub fn install_package(
     let _lock = pbs_config::open_backup_lockfile(LOCK, None, true)?;
     let (mut registry, expected) = read()?;
     pbs_config::detect_modified_configuration_file(Some(digest), &expected)?;
-    registry.install_verified(package, publisher, &grants)?;
+    registry.install_verified(package, publisher, &grants, reset_configuration)?;
     save(&registry)
 }
 

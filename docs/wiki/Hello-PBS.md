@@ -34,6 +34,8 @@ the vendor server package's supporting files and verified native dependencies.
 7. Disable, install `hello-pbs-1.1.0.pbsplugin.json`, then demonstrate **Rollback**.
 8. Remove and reinstall to demonstrate retained settings, or explicitly discard
    configuration in the removal dialog to start again with defaults.
+   The install dialog also offers **Discard retained settings** for an uninstalled
+   plugin, including when an old schema prevents normal reinstallation.
 
 ## Author another plugin
 

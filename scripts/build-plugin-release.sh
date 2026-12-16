@@ -7,6 +7,7 @@ export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_LTO=false
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 revision=${REPOID:-$(git rev-parse HEAD)}
+[[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo 'REPOID must be the exact source commit SHA' >&2; exit 1; }
 export REPOID="$revision"
 version=4.2.15-1+cormier.plugin1
 out=${PBS_RELEASE_DIR:-/release}
@@ -24,15 +25,21 @@ for binary in proxmox-backup-manager proxmox-backup-debug; do
     install -m755 "$root/target/release/$binary" "package/usr/sbin/$binary"
 done
 # Retain the vendor's generated help index; rebuild every GUI source in Makefile order.
-python3 - "$root" "$stage/package" <<'PY'
+python3 - "$root" "$stage/package" "$revision" <<'PY'
 import pathlib, subprocess, sys
-root, package = map(pathlib.Path, sys.argv[1:])
+root, package = map(pathlib.Path, sys.argv[1:3])
 gui = package / 'usr/share/javascript/proxmox-backup/js/proxmox-backup-gui.js'
 original = gui.read_text()
 marker = original.index("Ext.define(")
 help_index = original[:marker]
 sources = subprocess.check_output(['make', '-s', '-C', str(root/'www'), '--eval=print-jssrc: ; @echo $(JSSRC)', 'print-jssrc'], text=True).split()
 gui.write_text(help_index + '\n' + '\n'.join((root/'www'/source).read_text() for source in sources))
+index = package / 'usr/share/javascript/proxmox-backup/index.hbs'
+html = index.read_text()
+marker = 'src="/js/proxmox-backup-gui.js"'
+if html.count(marker) != 1:
+    raise SystemExit('Could not identify the PBS GUI script for cache invalidation')
+index.write_text(html.replace(marker, 'src="/js/proxmox-backup-gui.js?plugin-build=' + sys.argv[3] + '"'))
 PY
 sed -i "s/^Version: .*/Version: $version/" package/DEBIAN/control
 cd "$root"

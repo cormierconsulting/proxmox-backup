@@ -119,6 +119,8 @@ try:
     status, login = request("POST", "/api2/json/access/ticket", {"username": "root@pam", "password": password})
     check("native PBS authentication", status == 200)
     auth = login["data"]
+    status, index = request("GET", "/", auth=auth)
+    check("installed GUI cache key matches the build", status == 200 and "plugin-build=" + expected_revision in index)
     status, gui = request("GET", "/js/proxmox-backup-gui.js", auth=auth)
     check("installed GUI contains plugin manager", status == 200 and "PBS.config.PluginManager" in gui and "pbsInstalledPluginView" in gui)
     check("anonymous inventory rejected", request("GET", endpoint)[0] in [401, 403])
